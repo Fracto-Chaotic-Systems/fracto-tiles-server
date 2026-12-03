@@ -1,5 +1,9 @@
 # fracto-tiles-server
 
+The entry point delegates CORS to `@fracto/sdk/utils/Cors.js`, preserving its
+credentialed UI policy, allowed methods/headers and request timing metrics.
+Invalid/multiple origins are not reflected; wildcard responses omit credentials.
+
 Startup coverage initialization counts the already-loaded spatial index without
 constructing a second Set entry for every shortcode. Membership Sets are built
 only on first coverage use; ordinary tile access retains the complete compiled

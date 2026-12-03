@@ -1,4 +1,5 @@
 import express from 'express'
+import {create_service_cors} from '@fracto/sdk/utils/Cors.js'
 import chalk from 'chalk'
 const FRACTO_TILES_PORT = Number(process.env.FRACTO_TILES_PORT || 3004)
 
@@ -57,6 +58,7 @@ if (cache_metadata.created_at) {
 }
 
 const app = express()
+const service_cors = create_service_cors()
 await initialize_mesh_storage()
 const mesh_source_identity = {
    index_fingerprint: cache_metadata.fingerprint,
@@ -86,16 +88,7 @@ app.use((req, res, next) => {
          record_runtime_metric('canvas_buffer_request', duration_ms, res.statusCode)
       }
    })
-   const origin = req.headers.origin
-   const ui_origin = process.env.FRACTO_UI_ORIGIN || `http://localhost:${process.env.FRACTO_UI_PORT || 3006}`
-   const credentialed = Boolean(origin && (origin === ui_origin || process.env.FRACTO_ALLOW_CORS_ALL === 'true'))
-   res.setHeader('Access-Control-Allow-Origin', credentialed ? origin : '*')
-   res.vary('Origin')
-   if (credentialed) res.setHeader('Access-Control-Allow-Credentials', 'true')
-   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
-   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With, X-Fracto-Service-Token')
-   if (req.method === 'OPTIONS') return res.status(204).end()
-   next()
+   service_cors(req, res, next)
 })
 
 app.listen(FRACTO_TILES_PORT, () => {
