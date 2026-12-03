@@ -5,9 +5,38 @@ Mesh sync inventory acquisition uses internal `/sessions/start` and
 store, report checked-file counts, and return the catalog when ready, so large
 volumes do not need one long HTTP request. Closing an in-flight scan marks it
 abandoned and releases its reservation after outstanding reads finish. The
-legacy `/sessions` route remains available. Numerical tile files are not scanned.
-Internal POST `/identity` exposes only the catalog version, namespace and build
-profile for an inexpensive compatibility check before acquiring the local store.
+legacy `/sessions` route remains available. Numerical tile directories are not
+traversed; sharing reads only the source tile for each candidate mesh, through
+the configured tile loader (which may download missing remote-cache tiles).
+Sources are released after each read to bound retained memory.
+Internal POST `/identity` exposes version 2, portable namespace, source generation
+and build profile for a cheap compatibility check before reserving either store.
+Both peers must support version 2; index coverage/fingerprints and source storage
+mode may differ. The same identities appear in catalogs, plus `records` and
+aggregate `validation: {recovered, rejected}` counts. Catalogs remain bounded to
+500,000 records/64 MiB; files to 16 MiB compressed/decompressed. All internal
+requests require the private service token; admin peer hops use the pair secret.
+
+`SharingValidation.js` owns serial per-file source validation and legacy repair
+during an explicit sharing preview. It verifies the complete geometry against
+the numerical tile and current profile via the SDK. Only proven legacy files
+are retagged. Before atomic journaled replacement, a fsynced-directory hard link
+`<shortcode>.gz.pre-portable-<original-sha256>` preserves the exact original file.
+These backups are never scanned, served or shared; they remain until deliberately
+removed by an operator. A filesystem that cannot preserve a hard link stops
+recovery without replacing the original. No startup-wide migration occurs.
+Unavailable/differing sources and corrupt/profile-incompatible files retain their
+bytes and stay stale/invalid, excluded from runtime readiness and sharing. Later
+previews retry validation. Recovery counts and excluded-file counts reach the UI.
+Recovery can change local files during preview even if no transfer is applied.
+When a valid peer copy replaces a rejected stale/invalid target, the target's
+original bytes are retained with the same backup convention before publication.
+
+Reads and imports repeat checksum, shortcode, portable identity, source SHA-256
+and complete geometry validation. Validation failure never publishes the import;
+409 source/content/profile errors require correct source access or a rebuild,
+422 checksum/format errors require valid transfer bytes. Existing reservations,
+snapshot checks, disk-capacity checks and durable publication remain in force.
 
 `Jobs.js` owns queued test jobs launched from the freeform bailiwick panel.
 POST `/terrain-cache/jobs` accepts a bailiwick ID, loads its saved display region
@@ -42,8 +71,8 @@ stops startup instead of silently falling back to an ephemeral directory.
 Builds enforce the existing tile-volume minimum free-space setting. See the SDK
 README for preparation commands and the read-only local-source mount exception.
 The SDK's `terrain/README.md` defines the binary format and transform contract.
-Missing tiles produce partial results. Neighbor seam repair and flight-simulator
-assembly are deferred; this button only preconstructs and stores the meshes.
+Missing tiles produce partial results. Build-time neighbor sampling is deferred;
+runtime assembly uses `/mesh_terrain` and the simulator's seam/welding logic.
 
 The service owns one `MeshInventoryStore` for the mesh volume. It loads durable
 snapshots/journals and recovers pending publications before listening; an absent

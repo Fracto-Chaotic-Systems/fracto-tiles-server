@@ -61,8 +61,6 @@ const app = express()
 const service_cors = create_service_cors()
 await initialize_mesh_storage()
 const mesh_source_identity = {
-   index_fingerprint: cache_metadata.fingerprint,
-   source_mode: process.env.FRACTO_TILE_SOURCE_MODE || 'remote-cache',
    source_generation: process.env.FRACTO_TILE_SOURCE_GENERATION || 'remote-default',
 }
 const mesh_inventory = await new MeshInventoryStore({source_identity: mesh_source_identity}).initialize()
@@ -73,7 +71,14 @@ for (const {level, ready, total, stale, invalid} of mesh_levels) {
 if (!mesh_levels.length) console.log('Mesh inventory: no meshes')
 const terrain_cache = create_terrain_cache_handlers({source_identity: mesh_source_identity, inventory_store: mesh_inventory})
 const handle_mesh = create_mesh_handler({source_identity: mesh_source_identity, inventory_store: mesh_inventory})
-app.use('/internal/mesh-sync', require_internal_service, create_mesh_file_sync_router({inventory_store: mesh_inventory, has_active_jobs: terrain_cache.has_active_jobs}))
+app.use('/internal/mesh-sync', require_internal_service, create_mesh_file_sync_router({
+   inventory_store: mesh_inventory,
+   has_active_jobs: terrain_cache.has_active_jobs,
+   read_tile: async code => {
+      try { return await FractoTileCache.get_tile(code) }
+      finally { FractoTileCache.release_tile(code) }
+   },
+}))
 // Automation jobs may contain thousands of shortcodes. Keep this configurable
 // for installations with larger or stricter request-size requirements.
 const json_body_limit = process.env.FRACTO_JSON_BODY_LIMIT || '25mb'
@@ -103,7 +108,12 @@ app.use((req, res, next) => req.path === '/' ? next() : require_enabled_user_if_
 const numerical_tiles = create_tile_handlers({
    get_level: level => FractoIndexedTiles.get_set_level('indexed', level),
    get_tile: code => FractoTileCache.get_tile(code),
-   source_id: JSON.stringify(mesh_source_identity),
+   // Numerical availability still changes with index coverage; mesh portability does not.
+   source_id: JSON.stringify({
+      ...mesh_source_identity,
+      index_fingerprint: cache_metadata.fingerprint,
+      source_mode: process.env.FRACTO_TILE_SOURCE_MODE || 'remote-cache',
+   }),
 })
 app.get('/tile', numerical_tiles.tile)
 app.get('/tile_availability', numerical_tiles.availability)

@@ -10,6 +10,11 @@ import {
 import { decode_terrain_mesh } from "@fracto/sdk/terrain/Cache.js";
 import { durable_replace } from "@fracto/sdk/terrain/DurableFile.js";
 import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Profile.js";
+import {
+  prepare_sharing_record,
+  preserve_original,
+  verify_sharing_mesh,
+} from "./SharingValidation.js";
 
 export const MAX_MESH_BYTES = 16 * 1024 * 1024;
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -32,12 +37,14 @@ export class MeshFileSync {
     has_active_jobs = () => false,
     capacity = assert_mesh_capacity,
     ttl_ms = 300000,
+    read_tile,
   }) {
     Object.assign(this, {
       store: inventory_store,
       has_active_jobs,
       capacity,
       ttl_ms,
+      read_tile,
     });
     this.sessions = new Map();
   }
@@ -70,7 +77,10 @@ export class MeshFileSync {
         session.catalog = await this.catalog({
           on_progress: ({ files_checked }) => {
             if (session.abandoned) throw fail("mesh_session_expired", 404);
-            session.files_checked = files_checked;
+            session.files_checked = Math.max(
+              session.files_checked,
+              files_checked,
+            );
           },
         });
         session.status = "ready";
@@ -138,6 +148,16 @@ export class MeshFileSync {
   }
   async catalog(options = {}) {
     await this.store.reconcile(options);
+    const validation = { recovered: 0, rejected: 0 };
+    const candidates = this.store.inventory.snapshot().records;
+    if (candidates.length > 500000) throw fail("mesh_catalog_limit", 413);
+    let files_checked = 0;
+    for (const { short_code } of candidates) {
+      const result = await prepare_sharing_record(this, short_code);
+      validation.recovered += Number(Boolean(result.recovered));
+      validation.rejected += Number(Boolean(result.rejected));
+      options.on_progress?.({ files_checked: ++files_checked });
+    }
     const records = this.store.inventory
       .snapshot()
       .records.map(({ short_code }) => {
@@ -152,14 +172,21 @@ export class MeshFileSync {
       .sort((a, b) => a.short_code.localeCompare(b.short_code));
     if (records.length > 500000) throw fail("mesh_catalog_limit", 413);
     const catalog = {
-      version: 1,
-      namespace: this.store.inventory.namespace,
-      profile: TERRAIN_MESH_PROFILE,
+      ...this.identity(),
+      validation,
       records,
     };
     if (Buffer.byteLength(JSON.stringify(catalog)) > 64 * 1024 * 1024)
       throw fail("mesh_catalog_limit", 413);
     return catalog;
+  }
+  identity() {
+    return {
+      version: 2,
+      namespace: this.store.inventory.namespace,
+      source_generation: this.store.journal.source_identity?.source_generation,
+      profile: TERRAIN_MESH_PROFILE,
+    };
   }
   async filename(code, create = false) {
     let relative;
@@ -205,7 +232,7 @@ export class MeshFileSync {
       await handle.close();
     }
   }
-  validate(code, data, expected) {
+  async validate(code, data, expected) {
     if (data.length > MAX_MESH_BYTES) throw fail("mesh_file_limit", 413);
     let metadata;
     try {
@@ -220,10 +247,11 @@ export class MeshFileSync {
       throw fail("mesh_source_mismatch");
     if (sha(data) !== expected.sha256 || data.length !== expected.bytes)
       throw fail("mesh_checksum_mismatch", 422);
+    await verify_sharing_mesh(this, code, data);
   }
   async read(code, record) {
     const bytes = await this.read_bytes(await this.filename(code));
-    this.validate(code, bytes, record);
+    await this.validate(code, bytes, record);
     return { data: bytes.toString("base64") };
   }
   async write(code, { data, record, expected }) {
@@ -234,7 +262,7 @@ export class MeshFileSync {
       throw fail("mesh_file_limit", 413);
     const bytes = Buffer.from(data, "base64");
     if (bytes.toString("base64") !== data) throw fail("invalid_mesh_file", 422);
-    this.validate(code, bytes, record);
+    await this.validate(code, bytes, record);
     return this.store.enqueue(async () => {
       const filename = await this.filename(code, true);
       let current = null;
@@ -249,6 +277,8 @@ export class MeshFileSync {
       }
       if (current !== expected) throw fail("mesh_snapshot_changed");
       await this.capacity(this.store.root);
+      if (current !== null && !this.store.inventory.has_ready(code))
+        await preserve_original(this, filename, current);
       await this.store.journal.append({ type: "begin", short_code: code });
       try {
         await durable_replace(filename, bytes);
@@ -267,13 +297,7 @@ export function create_mesh_file_sync_router(options) {
   router.use(express.json({ limit: "24mb" }));
   router.post(
     "/identity",
-    safe(async (_req, res) =>
-      res.json({
-        version: 1,
-        namespace: sync.store.inventory.namespace,
-        profile: TERRAIN_MESH_PROFILE,
-      }),
-    ),
+    safe(async (_req, res) => res.json(sync.identity())),
   );
   router.post(
     "/sessions/start",

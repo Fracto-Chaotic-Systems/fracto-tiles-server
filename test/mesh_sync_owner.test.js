@@ -13,23 +13,22 @@ import {
   terrain_namespace,
 } from "@fracto/sdk/terrain/Cache.js";
 import { read_mesh_file } from "@fracto/sdk/terrain/Storage.js";
-import {
-  MeshFileSync,
-  create_mesh_file_sync_router,
-} from "../terrain/Sync.js";
+import { MeshFileSync, create_mesh_file_sync_router } from "../terrain/Sync.js";
 import { create_mesh_job_queue } from "../terrain/Queue.js";
 import {
   require_internal_service,
   internal_service_headers,
 } from "@fracto/sdk/utils/ServiceAuthorization.js";
-const identity = { generation: "mesh-sync-fixture" };
-const geometry = build_terrain_tile(
-  Array.from({ length: 256 }, () => Array.from({ length: 256 }, () => [2, 42])),
+const identity = { source_generation: "mesh-sync-fixture" };
+const source = Array.from({ length: 256 }, () =>
+  Array.from({ length: 256 }, () => [2, 42]),
 );
+const geometry = build_terrain_tile(source);
 const encoded = (code, variant = "same") =>
   encode_terrain_mesh(geometry, {
     short_code: code,
     namespace: terrain_namespace(identity),
+    source_generation: identity.source_generation,
     variant,
   }).compressed;
 
@@ -78,6 +77,7 @@ test("mesh imports reject checksum failures, symlink escapes, and abandoned stor
     sync = new MeshFileSync({
       inventory_store: store,
       capacity: async () => {},
+      read_tile: async () => source,
     });
     opened = await sync.open();
     const data = encoded("000000");
@@ -98,7 +98,11 @@ test("mesh imports reject checksum failures, symlink escapes, and abandoned stor
     );
     await fs.mkdir(outside);
     await fs.writeFile(path.join(outside, "000000.gz"), "keep");
-    await fs.symlink(outside, path.join(root, "0000"), process.platform === "win32" ? "junction" : "dir");
+    await fs.symlink(
+      outside,
+      path.join(root, "0000"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
     await assert.rejects(
       sync.with_session(opened.id, () =>
         sync.write("000000", {
