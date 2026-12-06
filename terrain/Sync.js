@@ -15,6 +15,7 @@ import {
   preserve_original,
   verify_sharing_mesh,
 } from "./SharingValidation.js";
+import {paged_mesh_router} from "./PagedSync.js";
 
 export const MAX_MESH_BYTES = 16 * 1024 * 1024;
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -38,6 +39,7 @@ export class MeshFileSync {
     capacity = assert_mesh_capacity,
     ttl_ms = 300000,
     read_tile,
+    protocol_version = 3,
   }) {
     Object.assign(this, {
       store: inventory_store,
@@ -45,6 +47,7 @@ export class MeshFileSync {
       capacity,
       ttl_ms,
       read_tile,
+      protocol_version,
     });
     this.sessions = new Map();
   }
@@ -195,6 +198,7 @@ export class MeshFileSync {
     if (records.length > 500000) throw fail("mesh_catalog_limit", 413);
     const catalog = {
       ...this.identity(),
+      version: 2,
       validation,
       records,
     };
@@ -206,7 +210,7 @@ export class MeshFileSync {
   }
   identity() {
     return {
-      version: 2,
+      version: this.protocol_version,
       namespace: this.store.inventory.namespace,
       source_generation: this.store.journal.source_identity?.source_generation,
       profile: TERRAIN_MESH_PROFILE,
@@ -333,6 +337,7 @@ export function create_mesh_file_sync_router(options) {
   const router = express.Router(),
     sync = new MeshFileSync(options);
   router.use(express.json({ limit: "24mb" }));
+  router.use("/paged-sessions",paged_mesh_router(sync));
   router.post(
     "/identity",
     safe(async (_req, res) => res.json(sync.identity())),

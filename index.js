@@ -63,7 +63,7 @@ await initialize_mesh_storage()
 const mesh_source_identity = {
    source_generation: process.env.FRACTO_TILE_SOURCE_GENERATION || 'remote-default',
 }
-const mesh_inventory = await new MeshInventoryStore({source_identity: mesh_source_identity}).initialize()
+const mesh_inventory = await new MeshInventoryStore({source_identity: mesh_source_identity, backend: 'sqlite'}).initialize()
 const mesh_levels = mesh_inventory.inventory.summary().levels
 for (const {level, ready, total, stale, invalid} of mesh_levels) {
    console.log(`Mesh inventory level ${level}: ${ready}/${total}/${stale}/${invalid}`)

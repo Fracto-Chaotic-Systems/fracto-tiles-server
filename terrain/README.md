@@ -1,6 +1,21 @@
 # Terrain cache jobs
 
-Mesh sync inventory acquisition uses internal `/sessions/start` and
+Mesh sync protocol 3 uses internal POST `/paged-sessions` to reserve the store.
+POST `/paged-sessions/:id/page` accepts `{snapshot,after,limit}` and starts an
+asynchronous check. Poll `/status` for `{status,page,files_checked,total,...counts}`;
+`page` contains `{snapshot,after,records,next_cursor}`. The first cursor is `""`;
+`null` ends enumeration. Pages contain at most 1,024 strictly sorted records and
+2 MiB of JSON. Repeated current-page requests are idempotent. Snapshot tokens,
+cursor order and inventory revisions are checked; unexpected changes abort.
+POST `/heartbeat`, `/reset`, `/close`, `/read/:code`, `/write/:code` are relative
+to that session. Reset starts a fresh snapshot for post-transfer verification.
+Reservations block generation and reconciliation, suppress ordinary read-time
+observations, and serialize owned updates. Both peers heartbeat during checking.
+No complete mesh-tree scan is performed before paging the indexed inventory.
+The service uses `InventoryStore({backend:"sqlite"})`; startup migrates legacy
+metadata once without deleting it. See the SDK terrain README for storage details.
+
+Legacy mesh sync acquisition uses internal `/sessions/start` and
 `/sessions/:id/status` POST routes behind the service token. Scans reserve the
 store, report checked-file counts, and return the catalog when ready, so large
 volumes do not need one long HTTP request. Closing an in-flight scan marks it
@@ -9,12 +24,11 @@ legacy `/sessions` route remains available. Numerical tile directories are not
 traversed; sharing reads only the source tile for each candidate mesh, through
 the configured tile loader (which may download missing remote-cache tiles).
 Sources are released after each read to bound retained memory.
-Internal POST `/identity` exposes version 2, portable namespace, source generation
+Internal POST `/identity` exposes version 3, portable namespace, source generation
 and build profile for a cheap compatibility check before reserving either store.
-Both peers must support version 2; index coverage/fingerprints and source storage
-mode may differ. The same identities appear in catalogs, plus `records` and
-aggregate `validation: {recovered, rejected, trusted, verified}` counts. Catalogs remain bounded to
-500,000 records/64 MiB; files to 16 MiB compressed/decompressed. All internal
+Both peers must support version 3; index coverage/fingerprints and source storage
+mode may differ. Legacy catalog helpers remain bounded to 500,000 records/64 MiB
+and are not used by protocol 3. Files remain limited to 16 MiB compressed/decompressed. All internal
 requests require the private service token; admin peer hops use the pair secret.
 
 `SharingValidation.js` owns serial per-file source validation and legacy repair
