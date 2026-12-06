@@ -90,6 +90,8 @@ export async function prepare_sharing_record(sync, code) {
     return { recovered: result.recovered, verified: true };
   } catch (error) {
     if (!rejected.has(error.code)) throw error;
+    if (error.code === "mesh_source_unavailable")
+      return { rejected: true, reason: error.code };
     await sync.store.enqueue(async () => {
       const current = sync.store.inventory.get(code);
       if (!current || current.status !== "ready") return;
@@ -107,6 +109,6 @@ export async function prepare_sharing_record(sync, code) {
         complete: false,
       });
     });
-    return { rejected: true };
+    return { rejected: true, reason: error.code };
   }
 }

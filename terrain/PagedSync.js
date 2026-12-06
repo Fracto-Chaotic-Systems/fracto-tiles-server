@@ -3,9 +3,21 @@ import { randomUUID } from "node:crypto";
 import {
   MESH_PAGE_SIZE,
   MESH_PAGE_BYTES,
+  check_mesh_record,
   mesh_sync_error as fail,
 } from "@fracto/sdk/terrain/SyncProtocol.js";
 import { prepare_sharing_record } from "./SharingValidation.js";
+import { stable_json } from "@fracto/sdk/terrain/Identity.js";
+
+const wire = (row) => {
+  if (!row) throw fail("mesh_snapshot_changed");
+  return {
+    short_code: row.short_code,
+    sha256: row.sha256,
+    bytes: row.compressed_bytes,
+    status: row.status,
+  };
+};
 
 /** Reservations protect an indexed catalog; only a single bounded page is retained. */
 export class PagedMeshSessions {
@@ -19,7 +31,11 @@ export class PagedMeshSessions {
     s.timer = setTimeout(() => this.close(id), this.sync.ttl_ms);
     s.timer.unref?.();
   }
-  async open() {
+  async open(options = {}) {
+    if(!options || Array.isArray(options) || typeof options!=="object" || Object.keys(options).some(key=>key!=="mode"))throw fail("invalid_mesh_request",400);
+    const {mode="validated-v1"}=options;
+    if (!["metadata-v1", "validated-v1"].includes(mode))
+      throw fail("invalid_mesh_request", 400);
     return this.store.enqueue(async () => {
       if (
         this.store.sync_owner ||
@@ -30,6 +46,7 @@ export class PagedMeshSessions {
       const id = randomUUID(),
         s = {
           busy: false,
+          mode,
           status: "ready",
           cursor: "",
           counts: { trusted: 0, verified: 0, recovered: 0, rejected: 0 },
@@ -55,9 +72,16 @@ export class PagedMeshSessions {
     s.expected_revision = this.store.inventory.revision;
     s.cursor = "";
     s.page = null;
+    s.last_prepare = null;
     s.status = "ready";
     s.files_checked = 0;
-    s.counts = { trusted: 0, verified: 0, recovered: 0, rejected: 0 };
+    s.counts = {
+      trusted: 0,
+      verified: 0,
+      recovered: 0,
+      rejected: 0,
+      unverified: 0,
+    };
     s.total = this.store.inventory.summary().total;
     this.touch(id, s);
     return this.status(id);
@@ -68,6 +92,7 @@ export class PagedMeshSessions {
     return {
       id,
       status: s.status,
+      mode: s.mode,
       identity: this.sync.identity(),
       snapshot: s.snapshot,
       total: s.total,
@@ -131,6 +156,15 @@ export class PagedMeshSessions {
           records = [];
         for (const row of rows) {
           if (s.abandoned) throw fail("mesh_session_expired", 404);
+          if (s.mode === "metadata-v1") {
+            // Inventory comparison never reads files or downloads numerical tiles.
+            const trusted = this.store.is_validated(row.short_code);
+            s.counts.trusted += Number(trusted);
+            s.counts.unverified += Number(!trusted && row.status !== "invalid");
+            records.push(wire(row));
+            s.files_checked++;
+            continue;
+          }
           // Cheap stat/signature check invalidates receipts for externally changed files.
           await this.store.enqueue(() =>
             this.store.observe_file(row.short_code, false, false),
@@ -187,6 +221,39 @@ export class PagedMeshSessions {
       else this.touch(id, s);
     }
   }
+  prepare(id, code, record) {
+    check_mesh_record(record);
+    if (record.short_code !== code) throw fail("invalid_mesh_request", 400);
+    return this.operation(id, async () => {
+      const session = this.get(id);
+      await this.store.enqueue(() =>
+        this.store.observe_file(code, false, false),
+      );
+      const current = wire(this.store.inventory.get(code)),
+        expected = stable_json(record);
+      const cached = session.last_prepare;
+      if (
+        cached?.code === code &&
+        cached.expected === expected &&
+        stable_json(cached.result.record) === stable_json(current)
+      )
+        return cached.result;
+      if (stable_json(current) !== expected)
+        throw fail("mesh_snapshot_changed");
+      const result = await prepare_sharing_record(this.sync, code);
+      if (result.reason === "mesh_source_unavailable")
+        throw fail(result.reason);
+      const response = {
+        record: wire(this.store.inventory.get(code)),
+        trusted: Boolean(result.trusted),
+        verified: Boolean(result.verified),
+        recovered: Boolean(result.recovered),
+        rejected: Boolean(result.rejected),
+      };
+      session.last_prepare = { code, expected, result: response };
+      return response;
+    });
+  }
 }
 
 export function paged_mesh_router(sync) {
@@ -203,7 +270,7 @@ export function paged_mesh_router(sync) {
   };
   router.post(
     "/",
-    safe(() => sessions.open()),
+    safe((req) => sessions.open(req.body)),
   );
   router.post(
     "/:id/status",
@@ -220,6 +287,12 @@ export function paged_mesh_router(sync) {
   router.post(
     "/:id/reset",
     safe((req) => sessions.reset(req.params.id)),
+  );
+  router.post(
+    "/:id/prepare/:code",
+    safe((req) =>
+      sessions.prepare(req.params.id, req.params.code, req.body.record),
+    ),
   );
   router.post(
     "/:id/close",

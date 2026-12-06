@@ -1,6 +1,14 @@
 # Terrain cache jobs
 
 Mesh sync protocol 3 uses internal POST `/paged-sessions` to reserve the store.
+Identity advertises `catalog_modes:["metadata-v1"]`; pass `{mode:"metadata-v1"}`
+when opening to page indexed metadata without any file stat/read or source build.
+Omitted mode retains checked `validated-v1` pages for older callers. Metadata
+pages report `unverified` counts without manufacturing proof. POST
+`/:id/prepare/:code` under `/paged-sessions` checks a pinned record and file
+signature, then validates/reuses proof and recovers legacy bytes just before copy.
+It returns the current ready record and validation flags; an immediate repeated
+prepare with the original pin returns the cached result after a lost reply.
 POST `/paged-sessions/:id/page` accepts `{snapshot,after,limit}` and starts an
 asynchronous check. Poll `/status` for `{status,page,files_checked,total,...counts}`;
 `page` contains `{snapshot,after,records,next_cursor}`. The first cursor is `""`;
@@ -32,17 +40,17 @@ and are not used by protocol 3. Files remain limited to 16 MiB compressed/decomp
 requests require the private service token; admin peer hops use the pair secret.
 
 `SharingValidation.js` owns serial per-file source validation and legacy repair
-during an explicit sharing preview. It verifies the complete geometry against
+during transfer preparation (or legacy checked pages). It verifies the complete geometry against
 the numerical tile and current profile via the SDK. Only proven legacy files
 are retagged. Before atomic journaled replacement, a fsynced-directory hard link
 `<shortcode>.gz.pre-portable-<original-sha256>` preserves the exact original file.
 These backups are never scanned, served or shared; they remain until deliberately
 removed by an operator. A filesystem that cannot preserve a hard link stops
 recovery without replacing the original. No startup-wide migration occurs.
-Unavailable/differing sources and corrupt/profile-incompatible files retain their
-bytes and stay stale/invalid, excluded from runtime readiness and sharing. Later
-previews retry validation. Recovery counts and excluded-file counts reach the UI.
-Recovery can change local files during preview even if no transfer is applied.
+Differing sources and corrupt/profile-incompatible files retain their bytes and
+are excluded from readiness and sharing. Temporarily unavailable sources stop
+preparation without changing file readiness. Later applies retry validation.
+Recovery/exclusion counts reach the UI. Metadata preview never changes mesh files.
 When a valid peer copy replaces a rejected stale/invalid target, the target's
 original bytes are retained with the same backup convention before publication.
 
@@ -50,12 +58,12 @@ Each mesh earns a durable validation receipt once, bound to exact compressed
 SHA-256, source/profile namespace and validator version. New local builds earn
 proof through their acknowledged publication checksum; new imports and legacy
 files earn it after full source/geometry verification. Unchanged files then use
-metadata/signature checks and trusted inventory records during preview, with no
+indexed metadata during preview and signature checks when preparing a copy, with no
 numerical reads, gzip payload reads or geometry reconstruction. Proof survives
 restart in the existing inventory snapshot/journal and is discarded on detected
 byte changes, missing/corrupt files, pending writes or identity/version changes.
-An older installation without receipts needs one warm-up pass. Existing recovered
-meshes are retained; partial receipt progress is durable if a check is interrupted.
+An older installation without receipts validates incrementally while copying.
+Existing recovered meshes are retained; partial receipt progress is durable.
 
 Sender reads still checksum the actual bytes before transfer. New received bytes
 undergo full source validation before publication and receipt creation; identical
@@ -66,13 +74,13 @@ build jobs rather than reused. Validation failure never publishes the import;
 422 checksum/format errors require valid transfer bytes. Existing reservations,
 snapshot checks, disk-capacity checks and durable publication remain in force.
 
-Acquisition status distinguishes `stage: scanning|validating`, `files_checked`,
+Legacy acquisition status distinguishes `stage: scanning|validating`, `files_checked`,
 `files_total` (validation only), `trusted` and `verified`. The phase counter resets
 between metadata scanning and receipt/source checks; the earlier scan total no
 longer masks progress. Admin forwards only these bounded operational fields.
 Only existing mesh files are traversed, not every possible numerical tile.
-Metadata reconciliation is still O(number of stored meshes); 70 million stored
-meshes require future paged/sharded catalogs rather than one whole-store exchange.
+Paged metadata comparison remains O(number of stored meshes), with bounded
+memory. Deployment-scale performance at 70 million meshes still needs measurement.
 
 `Jobs.js` owns queued test jobs launched from the freeform bailiwick panel.
 POST `/terrain-cache/jobs` accepts a bailiwick ID, loads its saved display region
