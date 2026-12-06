@@ -68,19 +68,21 @@ export class MeshFileSync {
     )
       throw fail("mesh_jobs_active");
     const id = randomUUID(),
-      session = { busy: true, status: "checking", files_checked: 0 };
+      session = {
+        busy: true,
+        status: "checking",
+        files_checked: 0,
+        stage: "scanning",
+      };
     this.store.sync_owner = id;
     this.sessions.set(id, session);
     this.touch(id, session);
     session.completion = (async () => {
       try {
         session.catalog = await this.catalog({
-          on_progress: ({ files_checked }) => {
+          on_progress: (progress) => {
             if (session.abandoned) throw fail("mesh_session_expired", 404);
-            session.files_checked = Math.max(
-              session.files_checked,
-              files_checked,
-            );
+            Object.assign(session, progress);
           },
         });
         session.status = "ready";
@@ -117,6 +119,10 @@ export class MeshFileSync {
       id,
       status: session.status,
       files_checked: session.files_checked,
+      stage: session.stage,
+      files_total: session.files_total,
+      trusted: session.trusted || 0,
+      verified: session.verified || 0,
       ...(session.status === "ready" ? { catalog: session.catalog } : {}),
       ...(session.status === "failed" ? { error: session.error } : {}),
     };
@@ -147,16 +153,32 @@ export class MeshFileSync {
     }
   }
   async catalog(options = {}) {
-    await this.store.reconcile(options);
-    const validation = { recovered: 0, rejected: 0 };
+    await this.store.reconcile({
+      ...options,
+      on_progress: (progress) =>
+        options.on_progress?.({ ...progress, stage: "scanning" }),
+    });
+    const validation = { recovered: 0, rejected: 0, trusted: 0, verified: 0 };
     const candidates = this.store.inventory.snapshot().records;
     if (candidates.length > 500000) throw fail("mesh_catalog_limit", 413);
     let files_checked = 0;
+    const notify = () =>
+      options.on_progress?.({
+        stage: "validating",
+        files_checked,
+        files_total: candidates.length,
+        trusted: validation.trusted,
+        verified: validation.verified,
+      });
+    notify();
     for (const { short_code } of candidates) {
       const result = await prepare_sharing_record(this, short_code);
       validation.recovered += Number(Boolean(result.recovered));
       validation.rejected += Number(Boolean(result.rejected));
-      options.on_progress?.({ files_checked: ++files_checked });
+      validation.trusted += Number(Boolean(result.trusted));
+      validation.verified += Number(Boolean(result.verified));
+      files_checked++;
+      notify();
     }
     const records = this.store.inventory
       .snapshot()
@@ -178,6 +200,8 @@ export class MeshFileSync {
     };
     if (Buffer.byteLength(JSON.stringify(catalog)) > 64 * 1024 * 1024)
       throw fail("mesh_catalog_limit", 413);
+    if (validation.verified)
+      await this.store.enqueue(() => this.store.journal.checkpoint());
     return catalog;
   }
   identity() {
@@ -234,6 +258,9 @@ export class MeshFileSync {
   }
   async validate(code, data, expected) {
     if (data.length > MAX_MESH_BYTES) throw fail("mesh_file_limit", 413);
+    if (sha(data) !== expected.sha256 || data.length !== expected.bytes)
+      throw fail("mesh_checksum_mismatch", 422);
+    if (this.store.is_validated(code, expected.sha256)) return;
     let metadata;
     try {
       metadata = decode_terrain_mesh(data, false).metadata;
@@ -245,13 +272,19 @@ export class MeshFileSync {
       metadata.namespace !== this.store.inventory.namespace
     )
       throw fail("mesh_source_mismatch");
-    if (sha(data) !== expected.sha256 || data.length !== expected.bytes)
-      throw fail("mesh_checksum_mismatch", 422);
     await verify_sharing_mesh(this, code, data);
   }
   async read(code, record) {
-    const bytes = await this.read_bytes(await this.filename(code));
-    await this.validate(code, bytes, record);
+    let bytes;
+    try {
+      bytes = await this.read_bytes(await this.filename(code));
+      await this.validate(code, bytes, record);
+      await this.store.confirm_validation(code, record.sha256);
+    } catch (error) {
+      if (error.code !== "unsafe_mesh_path")
+        await this.store.observe(code, { force: true });
+      throw error;
+    }
     return { data: bytes.toString("base64") };
   }
   async write(code, { data, record, expected }) {
@@ -273,9 +306,13 @@ export class MeshFileSync {
       }
       if (current === record.sha256) {
         await this.store.observe_file(code, true, true);
+        await this.store.confirm_validation_file(code, record.sha256);
         return { reused: true };
       }
-      if (current !== expected) throw fail("mesh_snapshot_changed");
+      if (current !== expected) {
+        await this.store.observe_file(code, false, true);
+        throw fail("mesh_snapshot_changed");
+      }
       await this.capacity(this.store.root);
       if (current !== null && !this.store.inventory.has_ready(code))
         await preserve_original(this, filename, current);
@@ -285,6 +322,7 @@ export class MeshFileSync {
       } finally {
         await this.store.observe_file(code, true, true);
       }
+      await this.store.confirm_validation_file(code, record.sha256);
       return { stored: true };
     });
   }

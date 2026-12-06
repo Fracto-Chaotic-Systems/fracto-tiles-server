@@ -65,6 +65,7 @@ export async function preserve_original(sync, filename, checksum) {
  * Failed validation preserves the file and excludes it from the ready inventory.
  */
 export async function prepare_sharing_record(sync, code) {
+  if (sync.store.is_validated(code)) return { trusted: true };
   try {
     const filename = await sync.filename(code),
       bytes = await sync.read_bytes(filename);
@@ -84,8 +85,9 @@ export async function prepare_sharing_record(sync, code) {
           await sync.store.observe_file(code, true, true);
         }
       } else await sync.store.observe_file(code, false, true);
+      await sync.store.confirm_validation_file(code, sha(result.bytes));
     });
-    return { recovered: result.recovered };
+    return { recovered: result.recovered, verified: true };
   } catch (error) {
     if (!rejected.has(error.code)) throw error;
     await sync.store.enqueue(async () => {

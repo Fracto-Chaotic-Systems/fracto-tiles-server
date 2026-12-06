@@ -13,7 +13,7 @@ Internal POST `/identity` exposes version 2, portable namespace, source generati
 and build profile for a cheap compatibility check before reserving either store.
 Both peers must support version 2; index coverage/fingerprints and source storage
 mode may differ. The same identities appear in catalogs, plus `records` and
-aggregate `validation: {recovered, rejected}` counts. Catalogs remain bounded to
+aggregate `validation: {recovered, rejected, trusted, verified}` counts. Catalogs remain bounded to
 500,000 records/64 MiB; files to 16 MiB compressed/decompressed. All internal
 requests require the private service token; admin peer hops use the pair secret.
 
@@ -32,11 +32,33 @@ Recovery can change local files during preview even if no transfer is applied.
 When a valid peer copy replaces a rejected stale/invalid target, the target's
 original bytes are retained with the same backup convention before publication.
 
-Reads and imports repeat checksum, shortcode, portable identity, source SHA-256
-and complete geometry validation. Validation failure never publishes the import;
+Each mesh earns a durable validation receipt once, bound to exact compressed
+SHA-256, source/profile namespace and validator version. New local builds earn
+proof through their acknowledged publication checksum; new imports and legacy
+files earn it after full source/geometry verification. Unchanged files then use
+metadata/signature checks and trusted inventory records during preview, with no
+numerical reads, gzip payload reads or geometry reconstruction. Proof survives
+restart in the existing inventory snapshot/journal and is discarded on detected
+byte changes, missing/corrupt files, pending writes or identity/version changes.
+An older installation without receipts needs one warm-up pass. Existing recovered
+meshes are retained; partial receipt progress is durable if a check is interrupted.
+
+Sender reads still checksum the actual bytes before transfer. New received bytes
+undergo full source validation before publication and receipt creation; identical
+retries reuse proof. Evidence found while reading refreshes the inventory instead
+of continuing to trust an old receipt. Known-invalid files are rebuilt by selected
+build jobs rather than reused. Validation failure never publishes the import;
 409 source/content/profile errors require correct source access or a rebuild,
 422 checksum/format errors require valid transfer bytes. Existing reservations,
 snapshot checks, disk-capacity checks and durable publication remain in force.
+
+Acquisition status distinguishes `stage: scanning|validating`, `files_checked`,
+`files_total` (validation only), `trusted` and `verified`. The phase counter resets
+between metadata scanning and receipt/source checks; the earlier scan total no
+longer masks progress. Admin forwards only these bounded operational fields.
+Only existing mesh files are traversed, not every possible numerical tile.
+Metadata reconciliation is still O(number of stored meshes); 70 million stored
+meshes require future paged/sharded catalogs rather than one whole-store exchange.
 
 `Jobs.js` owns queued test jobs launched from the freeform bailiwick panel.
 POST `/terrain-cache/jobs` accepts a bailiwick ID, loads its saved display region

@@ -276,18 +276,22 @@ test("job worker handshakes await inventory durability and job failure recovers 
     calls = [];
   worker.postMessage = (message) => replies.push(message);
   worker.terminate = async () => calls.push("terminate");
-  let release;
+  let release, evidence;
   const gate = new Promise((resolve) => {
     release = resolve;
   });
   const handlers = create_terrain_cache_handlers({
     source_identity: identity,
     inventory_store: {
+      inventory: { get: () => ({ status: "invalid" }) },
       begin: async (code) => {
         calls.push(code);
         await gate;
       },
-      observe: async (code) => calls.push(`observe ${code}`),
+      observe: async (code, options) => {
+        evidence = options.validated_sha256;
+        calls.push(`observe ${code}`);
+      },
       recover_pending: async () => calls.push("recover"),
     },
     get_record: async () => ({
@@ -295,7 +299,10 @@ test("job worker handshakes await inventory durability and job failure recovers 
       display_settings: { scope: 0.024, focal_point: { x: -0.16, y: 1.035 } },
     }),
     get_codes: () => new Set(["0133230033"]),
-    create_worker: () => worker,
+    create_worker: (options) => {
+      assert.equal(options.plan.tiles[0].force_rebuild, true);
+      return worker;
+    },
   });
   const started = response();
   await handlers.start({ body: { bailiwick_id: 55 } }, started);
@@ -309,10 +316,16 @@ test("job worker handshakes await inventory durability and job failure recovers 
   await tick();
   assert.equal(replies[0].inventory_response.id, 1);
   worker.emit("message", {
-    inventory_request: { id: 2, action: "observe", short_code: "0133230033" },
+    inventory_request: {
+      id: 2,
+      action: "observe",
+      short_code: "0133230033",
+      validated_sha256: "a".repeat(64),
+    },
   });
   await tick();
   assert.equal(replies[1].inventory_response.id, 2);
+  assert.equal(evidence, "a".repeat(64));
   worker.emit("error", new Error("worker lost"));
   await tick();
   assert.deepEqual(calls.slice(-2), ["terminate", "recover"]);

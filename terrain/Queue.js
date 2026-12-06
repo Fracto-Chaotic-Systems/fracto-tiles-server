@@ -84,7 +84,15 @@ export function create_mesh_job_queue({
     };
     try {
       worker = create_worker({
-        plan: job.plan,
+        plan: {
+          ...job.plan,
+          tiles: job.plan.tiles.map((tile) => ({
+            ...tile,
+            force_rebuild:
+              inventory_store?.inventory?.get?.(tile.short_code)?.status ===
+              "invalid",
+          })),
+        },
         source_identity,
         cache_root: path.resolve(cache_root),
         maintain_inventory: Boolean(inventory_store),
@@ -100,6 +108,7 @@ export function create_mesh_job_queue({
                 ? () =>
                     inventory_store.observe(request.short_code, {
                       complete: true,
+                      validated_sha256: request.validated_sha256,
                     })
                 : () =>
                     Promise.reject(new Error("Unknown inventory operation"));

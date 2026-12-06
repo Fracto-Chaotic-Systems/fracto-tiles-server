@@ -1,6 +1,11 @@
 
 ## Dependency boundaries
 
+`mesh_validation_receipts.test.js` covers durable one-time source verification,
+warm previews without numerical/gzip reads, changed/missing/corrupt file
+invalidation, generation/profile/validator-version changes, old snapshot and
+journal failure recovery, build/import/retry receipts, and phase-aware progress.
+
 `mesh_sharing_validation.test.js` checks index/storage-independent identity,
 source and complete-geometry verification, original-preserving stale recovery,
 backup collision rejection, unavailable/mismatched source retries, restart

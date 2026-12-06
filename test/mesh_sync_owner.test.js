@@ -103,6 +103,12 @@ test("mesh imports reject checksum failures, symlink escapes, and abandoned stor
       path.join(root, "0000"),
       process.platform === "win32" ? "junction" : "dir",
     );
+    await assert.rejects(sync.read("000000", record), /unsafe_mesh_path/);
+    assert.equal(
+      store.inventory.has("000000"),
+      false,
+      "an unsafe read must not inspect files beyond the mesh store",
+    );
     await assert.rejects(
       sync.with_session(opened.id, () =>
         sync.write("000000", {
