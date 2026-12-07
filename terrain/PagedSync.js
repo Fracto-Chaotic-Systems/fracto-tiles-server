@@ -4,6 +4,8 @@ import {
   MESH_PAGE_SIZE,
   MESH_PAGE_BYTES,
   check_mesh_record,
+  MESH_BATCH_FILES,
+  MESH_BATCH_BYTES,
   mesh_sync_error as fail,
 } from "@fracto/sdk/terrain/SyncProtocol.js";
 import { prepare_sharing_record } from "./SharingValidation.js";
@@ -32,8 +34,14 @@ export class PagedMeshSessions {
     s.timer.unref?.();
   }
   async open(options = {}) {
-    if(!options || Array.isArray(options) || typeof options!=="object" || Object.keys(options).some(key=>key!=="mode"))throw fail("invalid_mesh_request",400);
-    const {mode="validated-v1"}=options;
+    if (
+      !options ||
+      Array.isArray(options) ||
+      typeof options !== "object" ||
+      Object.keys(options).some((key) => key !== "mode")
+    )
+      throw fail("invalid_mesh_request", 400);
+    const { mode = "validated-v1" } = options;
     if (!["metadata-v1", "validated-v1"].includes(mode))
       throw fail("invalid_mesh_request", 400);
     return this.store.enqueue(async () => {
@@ -73,6 +81,7 @@ export class PagedMeshSessions {
     s.cursor = "";
     s.page = null;
     s.last_prepare = null;
+    s.last_batch = null;
     s.status = "ready";
     s.files_checked = 0;
     s.counts = {
@@ -213,8 +222,10 @@ export class PagedMeshSessions {
     this.revision(s);
     s.busy = true;
     try {
-      return await fn();
+      s.operation_task = Promise.resolve().then(fn);
+      return await s.operation_task;
     } finally {
+      s.operation_task = null;
       s.expected_revision = this.store.inventory.revision;
       s.busy = false;
       if (s.abandoned) this.close(id);
@@ -224,34 +235,128 @@ export class PagedMeshSessions {
   prepare(id, code, record) {
     check_mesh_record(record);
     if (record.short_code !== code) throw fail("invalid_mesh_request", 400);
+    return this.operation(id, () =>
+      this.prepare_record(this.get(id), code, record),
+    );
+  }
+  async prepare_record(session, code, record) {
+    await this.store.enqueue(() => this.store.observe_file(code, false, false));
+    const current = wire(this.store.inventory.get(code)),
+      expected = stable_json(record);
+    const cached = session.last_prepare;
+    if (
+      cached?.code === code &&
+      cached.expected === expected &&
+      stable_json(cached.result.record) === stable_json(current)
+    )
+      return cached.result;
+    if (stable_json(current) !== expected) throw fail("mesh_snapshot_changed");
+    const result = await prepare_sharing_record(this.sync, code);
+    if (result.reason === "mesh_source_unavailable") throw fail(result.reason);
+    const response = {
+      record: wire(this.store.inventory.get(code)),
+      trusted: Boolean(result.trusted),
+      verified: Boolean(result.verified),
+      recovered: Boolean(result.recovered),
+      rejected: Boolean(result.rejected),
+    };
+    session.last_prepare = { code, expected, result: response };
+    return response;
+  }
+  check_batch(records) {
+    if (
+      !Array.isArray(records) ||
+      records.length < 1 ||
+      records.length > MESH_BATCH_FILES
+    )
+      throw fail("invalid_mesh_request", 400);
+    const codes = new Set();
+    let bytes = 0;
+    for (const record of records) {
+      check_mesh_record(record);
+      if (codes.has(record.short_code)) throw fail("invalid_mesh_request", 400);
+      codes.add(record.short_code);
+      bytes += record.bytes;
+    }
+    if (bytes > MESH_BATCH_BYTES) throw fail("mesh_transfer_limit", 413);
+  }
+  batch_read(id, body) {
+    if (!body || Object.keys(body).join() !== "records")
+      throw fail("invalid_mesh_request", 400);
+    const { records } = body;
+    this.check_batch(records);
     return this.operation(id, async () => {
-      const session = this.get(id);
-      await this.store.enqueue(() =>
-        this.store.observe_file(code, false, false),
+      const session = this.get(id),
+        key = stable_json(records),
+        cached = session.last_batch;
+      if (cached?.key === key) {
+        for (const record of records)
+          await this.store.enqueue(() =>
+            this.store.observe_file(record.short_code, false, false),
+          );
+        if (
+          cached.result.records.every(
+            (item) =>
+              stable_json(item.record) ===
+              stable_json(
+                wire(this.store.inventory.get(item.record.short_code)),
+              ),
+          )
+        )
+          return cached.result;
+      }
+      const settled = await Promise.allSettled(
+        records.map(async (record) => {
+          const prepared = await this.prepare_record(
+            session,
+            record.short_code,
+            record,
+          );
+          if (prepared.record.status !== "ready") return prepared;
+          return {
+            ...prepared,
+            ...(await this.sync.read(record.short_code, prepared.record)),
+          };
+        }),
       );
-      const current = wire(this.store.inventory.get(code)),
-        expected = stable_json(record);
-      const cached = session.last_prepare;
+      const failure = settled.find((item) => item.status === "rejected");
+      if (failure) throw failure.reason;
+      const result = { records: settled.map((item) => item.value) };
       if (
-        cached?.code === code &&
-        cached.expected === expected &&
-        stable_json(cached.result.record) === stable_json(current)
+        result.records.reduce(
+          (n, item) =>
+            n + (item.record.status === "ready" ? item.record.bytes : 0),
+          0,
+        ) > MESH_BATCH_BYTES
       )
-        return cached.result;
-      if (stable_json(current) !== expected)
-        throw fail("mesh_snapshot_changed");
-      const result = await prepare_sharing_record(this.sync, code);
-      if (result.reason === "mesh_source_unavailable")
-        throw fail(result.reason);
-      const response = {
-        record: wire(this.store.inventory.get(code)),
-        trusted: Boolean(result.trusted),
-        verified: Boolean(result.verified),
-        recovered: Boolean(result.recovered),
-        rejected: Boolean(result.rejected),
-      };
-      session.last_prepare = { code, expected, result: response };
-      return response;
+        throw fail("mesh_transfer_limit", 413);
+      session.last_batch = { key, result };
+      return result;
+    });
+  }
+  batch_write(id, body) {
+    if (!body || Object.keys(body).join() !== "transfers")
+      throw fail("invalid_mesh_request", 400);
+    const { transfers } = body;
+    if (!Array.isArray(transfers)) throw fail("invalid_mesh_request", 400);
+    this.check_batch(transfers.map((item) => item?.record));
+    for (const item of transfers) {
+      if (
+        Object.keys(item).sort().join() !== "data,expected,record" ||
+        item.record.status !== "ready" ||
+        typeof item.data !== "string" ||
+        item.data.length > Math.ceil(item.record.bytes / 3) * 4 ||
+        (item.expected !== null && !/^[a-f0-9]{64}$/.test(item.expected))
+      )
+        throw fail("invalid_mesh_request", 400);
+    }
+    return this.operation(id, async () => {
+      const settled = await Promise.allSettled(
+        transfers.map((item) => this.sync.write(item.record.short_code, item)),
+      );
+      const failure = settled.find((item) => item.status === "rejected");
+      if (failure) throw failure.reason;
+      return { results: settled.map((item) => item.value) };
     });
   }
 }
@@ -295,12 +400,21 @@ export function paged_mesh_router(sync) {
     ),
   );
   router.post(
+    "/:id/batch-read",
+    safe((req) => sessions.batch_read(req.params.id, req.body)),
+  );
+  router.post(
+    "/:id/batch-write",
+    safe((req) => sessions.batch_write(req.params.id, req.body)),
+  );
+  router.post(
     "/:id/close",
     safe(async (req) => {
-      const pending = sessions.sessions.get(req.params.id)?.task;
+      const session = sessions.sessions.get(req.params.id);
+      const pending = [session?.task, session?.operation_task];
       sessions.close(req.params.id);
       // Cancellation stays pending until the current source check releases ownership.
-      await pending;
+      await Promise.allSettled(pending);
       return { closed: true };
     }),
   );

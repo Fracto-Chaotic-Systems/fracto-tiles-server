@@ -112,6 +112,92 @@ test("metadata mode reads only indexed rows and leaves filesystem and source val
   }
 });
 
+test("batch contracts reject duplicates, excess records, aggregate bytes and unknown fields before writes", async () => {
+  const { store, sessions } = fixture(),
+    opened = await sessions.open({ mode: "metadata-v1" });
+  const records = store.inventory
+    .page("")
+    .map((r) => ({
+      short_code: r.short_code,
+      sha256: r.sha256,
+      bytes: r.compressed_bytes,
+      status: r.status,
+    }));
+  try {
+    assert.throws(
+      () =>
+        sessions.batch_read(opened.id, { records: [records[0], records[0]] }),
+      /invalid_mesh_request/,
+    );
+    assert.throws(
+      () =>
+        sessions.batch_read(opened.id, {
+          records: [...records, ...records, records[0]],
+        }),
+      /invalid_mesh_request/,
+    );
+    assert.throws(
+      () =>
+        sessions.batch_read(opened.id, {
+          records: records.map((r) => ({ ...r, bytes: 8 * 1024 * 1024 })),
+        }),
+      /mesh_transfer_limit/,
+    );
+    assert.throws(
+      () => sessions.batch_write(opened.id, { transfers: [], extra: true }),
+      /invalid_mesh_request/,
+    );
+    assert.throws(
+      () => sessions.batch_read(opened.id, null),
+      /invalid_mesh_request/,
+    );
+  } finally {
+    sessions.close(opened.id);
+  }
+});
+
+test("a failed batch waits for all publications before releasing an abandoned reservation", async () => {
+  const { store, sessions } = fixture(),
+    opened = await sessions.open({ mode: "metadata-v1" });
+  let release, failed;
+  const gate = new Promise((r) => (release = r)),
+    failureStarted = new Promise((r) => (failed = r));
+  const published = [];
+  sessions.sync.write = async (code) => {
+    if (code === "01") {
+      failed();
+      throw Object.assign(Error("mesh_checksum_mismatch"), {
+        code: "mesh_checksum_mismatch",
+        status: 422,
+      });
+    }
+    await gate;
+    published.push(code);
+    return { stored: true };
+  };
+  const transfers = store.inventory
+    .page("", 2)
+    .map((r) => ({
+      record: {
+        short_code: r.short_code,
+        sha256: r.sha256,
+        bytes: r.compressed_bytes,
+        status: r.status,
+      },
+      expected: null,
+      data: Buffer.alloc(100).toString("base64"),
+    }));
+  const request = sessions.batch_write(opened.id, { transfers });
+  await failureStarted;
+  assert.throws(() => sessions.reset(opened.id), /mesh_session_busy/);
+  sessions.close(opened.id);
+  assert.ok(store.sync_owner);
+  release();
+  await assert.rejects(request, /mesh_checksum_mismatch/);
+  assert.deepEqual(published, ["00"]);
+  assert.equal(store.sync_owner, null);
+});
+
 test("closing an in-flight page holds its reservation until the outstanding check ends", async () => {
   const { store, sessions } = fixture();
   let release;

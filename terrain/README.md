@@ -23,6 +23,16 @@ No complete mesh-tree scan is performed before paging the indexed inventory.
 The service uses `InventoryStore({backend:"sqlite"})`; startup migrates legacy
 metadata once without deleting it. See the SDK terrain README for storage details.
 
+`transfer_modes:["batch-v1"]` advertises bounded batch-read/batch-write routes
+under the reserved session. Each accepts at most eight distinct mesh records
+and 16 MiB aggregate compressed bytes. Independent source reads overlap inside
+the batch; file publication and inventory journal updates keep the existing
+single-owner queue. The last source batch is cached for lost-reply retry after
+legacy retagging. Partial receiver success remains durable and deduplicates by
+checksum on retry. A failed batch waits for all active file operations before
+the lease can close. Page/reset and unrelated operations remain blocked while
+that batch is active. No inventory schema or source-validation rules change.
+
 Legacy mesh sync acquisition uses internal `/sessions/start` and
 `/sessions/:id/status` POST routes behind the service token. Scans reserve the
 store, report checked-file counts, and return the catalog when ready, so large

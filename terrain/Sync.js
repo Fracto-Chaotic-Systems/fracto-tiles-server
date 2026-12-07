@@ -214,7 +214,7 @@ export class MeshFileSync {
       namespace: this.store.inventory.namespace,
       source_generation: this.store.journal.source_identity?.source_generation,
       profile: TERRAIN_MESH_PROFILE,
-      ...(this.protocol_version === 3 ? {catalog_modes: ["metadata-v1"]} : {}),
+      ...(this.protocol_version === 3 ? {catalog_modes: ["metadata-v1"],transfer_modes:["batch-v1"]} : {}),
     };
   }
   async filename(code, create = false) {

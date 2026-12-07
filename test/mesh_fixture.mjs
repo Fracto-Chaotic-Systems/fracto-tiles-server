@@ -14,10 +14,23 @@ if (process.argv.includes("--serve-fixture")) {
     source_identity: options.identity,
   }).initialize();
   const app = express();
-  const read_tile = async () =>
-    Array.from({ length: 256 }, () =>
-      Array.from({ length: 256 }, () => [2, 42]),
-    );
+  let active_reads = 0,
+    max_active_reads = 0,
+    tile_reads = 0;
+  const read_tile = async () => {
+    active_reads++;
+    tile_reads++;
+    max_active_reads = Math.max(max_active_reads, active_reads);
+    try {
+      if (options.read_delay_ms)
+        await new Promise((r) => setTimeout(r, options.read_delay_ms));
+      return Array.from({ length: 256 }, () =>
+        Array.from({ length: 256 }, () => [2, 42]),
+      );
+    } finally {
+      active_reads--;
+    }
+  };
   app.use(
     "/internal/mesh-sync",
     require_internal_service,
@@ -29,6 +42,7 @@ if (process.argv.includes("--serve-fixture")) {
     }),
   );
   await serve_fixture(app, express, {
+    metrics: () => ({ tile_reads, max_active_reads, active_reads }),
     state: () => ({
       sync_owner: store.sync_owner || null,
       layout: store.layout,
