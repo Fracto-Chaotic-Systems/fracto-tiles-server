@@ -19,6 +19,7 @@ import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import { read_mesh_file } from "@fracto/sdk/terrain/Storage.js";
 import { MeshFileSync } from "../terrain/Sync.js";
 import { mesh_validation_receipt } from "@fracto/sdk/terrain/PeerValidation.js";
+import { durable_replace } from "@fracto/sdk/terrain/DurableFile.js";
 
 const identity = { source_generation: "remote-default" };
 const source = Array.from({ length: 256 }, (_, x) =>
@@ -50,6 +51,195 @@ const legacy = (code) =>
       .digest("hex")
       .slice(0, 32),
   }).compressed;
+
+for (const backend of ["journal", "sqlite"])
+  test(`bounded receiver groups preserve durability with two barriers (${backend})`, async (t) => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "fracto-receiver-group-"),
+    );
+    let store;
+    t.after(async () => {
+      await store?.close();
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    store = await new MeshInventoryStore({
+      root,
+      layout: "shortcode",
+      source_identity: identity,
+      backend,
+    }).initialize();
+    const original = legacy("00");
+    await fs.writeFile(path.join(root, "00.gz"), original);
+    await store.observe("00", { force: true });
+    let active = 0,
+      maximum = 0,
+      reservation;
+    const sync = new MeshFileSync({
+      inventory_store: store,
+      capacity: async (_root, bytes) => {
+        reservation = bytes;
+      },
+      publish_file: async (filename, bytes) => {
+        active++;
+        maximum = Math.max(maximum, active);
+        assert.equal(
+          store.journal.pending.size,
+          8,
+          "all intents must be durable before any file is published",
+        );
+        try {
+          await durable_replace(filename, bytes);
+        } finally {
+          active--;
+        }
+      },
+    });
+    const transfers = ["00", "01", "02", "03", "10", "11", "12", "13"].map(
+      (code) => {
+        const bytes = encoded(code),
+          record = {
+            short_code: code,
+            status: "ready",
+            sha256: sha(bytes),
+            bytes: bytes.length,
+          };
+        return {
+          record,
+          data: bytes.toString("base64"),
+          expected: code === "00" ? sha(original) : null,
+          validation: mesh_validation_receipt(code, record, sync.identity()),
+        };
+      },
+    );
+    const batches = [],
+      append = store.journal.append_many.bind(store.journal);
+    store.journal.append_many = async (events) => {
+      if (events.length) batches.push(events.map((e) => e.type));
+      return append(events);
+    };
+    const result = await sync.write_batch(transfers);
+    assert.equal(result.results.length, 8);
+    assert.equal(
+      reservation,
+      transfers.reduce((n, t) => n + t.record.bytes, 0),
+    );
+    assert.deepEqual(
+      await fs.readFile(path.join(root, `00.gz.pre-portable-${sha(original)}`)),
+      original,
+      "group publication preserves the exact stale original",
+    );
+    assert.equal(
+      maximum,
+      8,
+      "independent durable file writes overlap within the bounded group",
+    );
+    assert.deepEqual(
+      batches.map((b) => b.length),
+      [8, 16],
+      "24 per-file journal commits become two durable group commits",
+    );
+    assert.ok(
+      Object.values(result.timing).every((v) => Number.isFinite(v) && v >= 0),
+    );
+    await store.close();
+    store = await new MeshInventoryStore({
+      root,
+      layout: "shortcode",
+      source_identity: identity,
+      backend,
+    }).initialize();
+    for (const { record } of transfers)
+      assert.equal(store.is_validated(record.short_code, record.sha256), true);
+    const retry = new MeshFileSync({
+      inventory_store: store,
+      capacity: async () => {},
+      publish_file: () => {
+        throw Error("retry rewrote a file");
+      },
+    });
+    assert.ok(
+      (await retry.write_batch(transfers)).results.every((r) => r.reused),
+    );
+  });
+
+test("receiver partial writes settle before failure; failed final commit recovers without manufacturing proof", async (t) => {
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "fracto-receiver-recovery-"),
+  );
+  let store;
+  t.after(async () => {
+    await store?.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  store = await new MeshInventoryStore({
+    root,
+    layout: "shortcode",
+    source_identity: identity,
+    backend: "sqlite",
+  }).initialize();
+  let active = 0;
+  const sync = new MeshFileSync({
+    inventory_store: store,
+    capacity: async () => {},
+    publish_file: async (filename, bytes) => {
+      active++;
+      try {
+        if (filename.endsWith("01.gz")) throw Error("disk failure");
+        await durable_replace(filename, bytes);
+      } finally {
+        active--;
+      }
+    },
+  });
+  const transfers = ["00", "01"].map((code) => {
+    const bytes = encoded(code),
+      record = {
+        short_code: code,
+        status: "ready",
+        sha256: sha(bytes),
+        bytes: bytes.length,
+      };
+    return {
+      record,
+      data: bytes.toString("base64"),
+      expected: null,
+      validation: mesh_validation_receipt(code, record, sync.identity()),
+    };
+  });
+  await assert.rejects(sync.write_batch(transfers), /disk failure/);
+  assert.equal(active, 0);
+  assert.equal(store.is_validated("00"), true);
+  assert.equal(store.is_validated("01"), false);
+  sync.publish_file = durable_replace;
+  const append = store.journal.append_many.bind(store.journal);
+  store.journal.append_many = (events) => {
+    if (events.some((e) => e.type === "observe")) throw Error("commit failure");
+    return append(events);
+  };
+  await assert.rejects(sync.write_batch(transfers), /commit failure/);
+  assert.equal(store.journal.pending.has("01"), true);
+  await store.close();
+  store = await new MeshInventoryStore({
+    root,
+    layout: "shortcode",
+    source_identity: identity,
+    backend: "sqlite",
+  }).initialize();
+  assert.equal(store.is_validated("00"), true);
+  assert.equal(
+    store.is_validated("01"),
+    false,
+    "a durable file alone must not manufacture a validation receipt",
+  );
+  const retry = new MeshFileSync({
+    inventory_store: store,
+    capacity: async () => {},
+  });
+  assert.ok(
+    (await retry.write_batch(transfers)).results.every((r) => r.reused),
+  );
+  assert.equal(store.is_validated("01"), true);
+});
 
 test("authenticated peer receipts skip numerical rebuilds only for exact current files; unknown proofs fall back", async (t) => {
   const root = await fs.mkdtemp(

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { constants } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import {
   mesh_relative_path,
   assert_mesh_capacity,
@@ -22,6 +23,7 @@ import {
   verify_sharing_mesh,
 } from "./SharingValidation.js";
 import { paged_mesh_router } from "./PagedSync.js";
+import { receive_meshes } from "./Receive.js";
 
 export const MAX_MESH_BYTES = 16 * 1024 * 1024;
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -46,6 +48,7 @@ export class MeshFileSync {
     ttl_ms = 300000,
     read_tile,
     protocol_version = 3,
+    publish_file = durable_replace,
   }) {
     Object.assign(this, {
       store: inventory_store,
@@ -54,6 +57,7 @@ export class MeshFileSync {
       ttl_ms,
       read_tile,
       protocol_version,
+      publish_file,
     });
     this.sessions = new Map();
   }
@@ -223,7 +227,11 @@ export class MeshFileSync {
       ...(this.protocol_version === 3
         ? {
             catalog_modes: ["metadata-v1"],
-            transfer_modes: ["batch-v1", MESH_PEER_VALIDATION],
+            transfer_modes: [
+              "batch-v1",
+              MESH_PEER_VALIDATION,
+              "group-commit-v1",
+            ],
           }
         : {}),
     };
@@ -317,6 +325,20 @@ export class MeshFileSync {
     };
   }
   async write(code, { data, record, expected, validation }) {
+    const timing = {},
+      started = performance.now();
+    const timed = async (key, fn) => {
+      const t = performance.now();
+      try {
+        return await fn();
+      } finally {
+        timing[key] = performance.now() - t;
+      }
+    };
+    const result = (value) => ({
+      ...value,
+      timing: { ...timing, total_ms: performance.now() - started },
+    });
     if (
       typeof data !== "string" ||
       data.length > Math.ceil(MAX_MESH_BYTES / 3) * 4
@@ -324,8 +346,13 @@ export class MeshFileSync {
       throw fail("mesh_file_limit", 413);
     const bytes = Buffer.from(data, "base64");
     if (bytes.toString("base64") !== data) throw fail("invalid_mesh_file", 422);
-    await this.validate(code, bytes, record, validation);
+    await timed("validation_ms", () =>
+      this.validate(code, bytes, record, validation),
+    );
+    const queued = performance.now();
     return this.store.enqueue(async () => {
+      timing.queue_ms = performance.now() - queued;
+      const preconditions = performance.now();
       const filename = await this.filename(code, true);
       let current = null;
       try {
@@ -333,27 +360,44 @@ export class MeshFileSync {
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
       }
+      timing.preconditions_ms = performance.now() - preconditions;
       if (current === record.sha256) {
         await this.store.observe_file(code, true, true);
         await this.store.confirm_validation_file(code, record.sha256);
-        return { reused: true };
+        return result({ reused: true });
       }
       if (current !== expected) {
         await this.store.observe_file(code, false, true);
         throw fail("mesh_snapshot_changed");
       }
-      await this.capacity(this.store.root);
+      await timed("capacity_ms", () => this.capacity(this.store.root));
       if (current !== null && !this.store.inventory.has_ready(code))
         await preserve_original(this, filename, current);
-      await this.store.journal.append({ type: "begin", short_code: code });
+      await timed("intent_ms", () =>
+        this.store.journal.append({ type: "begin", short_code: code }),
+      );
       try {
-        await durable_replace(filename, bytes);
+        await timed("publication_ms", () => durable_replace(filename, bytes));
       } finally {
-        await this.store.observe_file(code, true, true);
+        const event = await timed("observation_ms", () =>
+          this.store.observation_event(code, true, true),
+        );
+        if (event)
+          await timed("observation_commit_ms", () =>
+            this.store.journal.append(event),
+          );
       }
-      await this.store.confirm_validation_file(code, record.sha256);
-      return { stored: true };
+      await timed("commit_ms", () =>
+        this.store.confirm_validation_file(code, record.sha256),
+      );
+      return result({ stored: true });
     });
+  }
+  write_batch(transfers) {
+    return receive_meshes(
+      this,
+      transfers.map((item) => ({ ...item, code: item.record.short_code })),
+    );
   }
 }
 

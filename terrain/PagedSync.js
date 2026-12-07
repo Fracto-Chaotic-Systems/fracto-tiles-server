@@ -353,6 +353,7 @@ export class PagedMeshSessions {
         throw fail("invalid_mesh_request", 400);
     }
     return this.operation(id, async () => {
+      if (this.sync.write_batch) return this.sync.write_batch(transfers);
       const settled = await Promise.allSettled(
         transfers.map((item) => this.sync.write(item.record.short_code, item)),
       );

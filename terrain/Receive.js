@@ -1,0 +1,152 @@
+import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { MESH_VALIDATION_VERSION } from "@fracto/sdk/terrain/InventoryJournal.js";
+import {
+  MESH_BATCH_FILES,
+  MESH_BATCH_BYTES,
+  mesh_sync_error as fail,
+} from "@fracto/sdk/terrain/SyncProtocol.js";
+import { preserve_original } from "./SharingValidation.js";
+
+const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+async function settled(values, operation) {
+  const results = await Promise.allSettled(values.map(operation));
+  const error = results.find((r) => r.status === "rejected");
+  if (error) throw error.reason;
+  return results.map((r) => r.value);
+}
+
+/** Bound parallel file I/O; two durable journal barriers per group. The owner
+ * queue spans preconditions, write intents, all file writes, and final receipts.
+ * Never acknowledge or release a lease while a publication is still running.
+ */
+export async function receive_meshes(sync, transfers) {
+  if (
+    !Array.isArray(transfers) ||
+    transfers.length < 1 ||
+    transfers.length > MESH_BATCH_FILES ||
+    new Set(transfers.map((t) => t.code)).size !== transfers.length ||
+    transfers.reduce((n, t) => n + t.record.bytes, 0) > MESH_BATCH_BYTES
+  )
+    throw fail("mesh_transfer_limit", 413);
+  const timing = {},
+    started = performance.now();
+  const timed = async (key, fn) => {
+    const t = performance.now();
+    try {
+      return await fn();
+    } finally {
+      timing[key] = performance.now() - t;
+    }
+  };
+  const files = await timed("validation_ms", () =>
+    settled(transfers, async (item) => {
+      if (
+        typeof item.data !== "string" ||
+        item.data.length > Math.ceil((16 * 1024 * 1024) / 3) * 4
+      )
+        throw fail("mesh_file_limit", 413);
+      const bytes = Buffer.from(item.data, "base64");
+      if (bytes.toString("base64") !== item.data)
+        throw fail("invalid_mesh_file", 422);
+      await sync.validate(item.code, bytes, item.record, item.validation);
+      return { ...item, bytes };
+    }),
+  );
+  const queued = performance.now();
+  return sync.store.enqueue(async () => {
+    timing.queue_ms = performance.now() - queued;
+    const store = sync.store;
+    try {
+      await timed("preconditions_ms", () =>
+        settled(files, async (file) => {
+          file.filename = await sync.filename(file.code, true);
+          let current = null;
+          try {
+            current = hash(await sync.read_bytes(file.filename));
+          } catch (error) {
+            if (error.code !== "ENOENT") throw error;
+          }
+          file.reused = current === file.record.sha256;
+          if (!file.reused && current !== file.expected) {
+            file.conflict = true;
+            throw fail("mesh_snapshot_changed");
+          }
+          if (
+            !file.reused &&
+            current !== null &&
+            !store.inventory.has_ready(file.code)
+          )
+            await preserve_original(sync, file.filename, current);
+        }),
+      );
+    } catch (error) {
+      for (const file of files)
+        if (file.conflict) await store.observe_file(file.code, false, true);
+      throw error;
+    }
+    const changed = files.filter((file) => !file.reused);
+    if (changed.length) {
+      await timed("capacity_ms", () =>
+        sync.capacity(
+          store.root,
+          changed.reduce((n, f) => n + f.bytes.length, 0),
+        ),
+      );
+      await timed("intent_ms", () =>
+        store.journal.append_many(
+          changed.map((file) => ({ type: "begin", short_code: file.code })),
+        ),
+      );
+    }
+    const publications = await timed("publication_ms", () =>
+      Promise.allSettled(
+        files.map(async (file) => {
+          if (!file.reused) await sync.publish_file(file.filename, file.bytes);
+        }),
+      ),
+    );
+    const observations = await timed("observation_ms", () =>
+      Promise.allSettled(
+        files.map((file) => store.observation_event(file.code, true, true)),
+      ),
+    );
+    const events = [];
+    let changed_during_read;
+    for (const [i, result] of observations.entries()) {
+      if (result.status !== "fulfilled") continue; // Leave unreadable files pending for recovery.
+      if (result.value) events.push(result.value);
+      const file = files[i],
+        record = result.value?.record || store.inventory.get(file.code);
+      if (
+        publications[i].status === "fulfilled" &&
+        record?.sha256 === file.record.sha256 &&
+        record.namespace === store.inventory.namespace &&
+        record.status === "ready"
+      ) {
+        if (!store.is_validated(file.code, file.record.sha256))
+          events.push({
+            type: "validated",
+            short_code: file.code,
+            version: MESH_VALIDATION_VERSION,
+            namespace: store.inventory.namespace,
+            sha256: file.record.sha256,
+          });
+      } else if (publications[i].status === "fulfilled")
+        changed_during_read ||= fail("mesh_snapshot_changed");
+    }
+    await timed("commit_ms", () => store.journal.append_many(events));
+    const error = [...publications, ...observations].find(
+      (r) => r.status === "rejected",
+    );
+    if (error) throw error.reason;
+    if (changed_during_read) throw changed_during_read;
+    timing.total_ms = performance.now() - started;
+    return {
+      results: files.map((f) =>
+        f.reused ? { reused: true } : { stored: true },
+      ),
+      timing,
+    };
+  });
+}

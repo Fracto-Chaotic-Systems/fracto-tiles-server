@@ -27,11 +27,28 @@ metadata once without deleting it. See the SDK terrain README for storage detail
 under the reserved session. Each accepts at most eight distinct mesh records
 and 16 MiB aggregate compressed bytes. Independent source reads overlap inside
 the batch; file publication and inventory journal updates keep the existing
-single-owner queue. The last source batch is cached for lost-reply retry after
+single-owner queue. The receiver holds that queue for the full group, commits
+all write intents in one durable journal transaction, publishes up to eight
+independent files concurrently (each retains its own file/directory fsync), then
+commits stable observations and receipts in one final durable transaction. This
+reduces 24 inventory commits per eight new files to two without weakening durable
+acknowledgement. Capacity is checked for the complete group's compressed bytes.
+Identity advertises this receiver implementation with `group-commit-v1`; the
+request format remains `batch-v1`, so existing coordinators use it automatically.
+Failed file writes settle before the group responds; successful files persist,
+and uncommitted intents are recovered normally after a crash. The last source batch is cached for lost-reply retry after
 legacy retagging. Partial receiver success remains durable and deduplicates by
 checksum on retry. A failed batch waits for all active file operations before
 the lease can close. Page/reset and unrelated operations remain blocked while
 that batch is active. No inventory schema or source-validation rules change.
+
+Single and batch write responses also include optional `timing` in milliseconds:
+`validation_ms`, `queue_ms`, `preconditions_ms`, `capacity_ms`, `intent_ms`,
+`publication_ms`, `observation_ms`, `commit_ms`, `total_ms`. Single writes retain
+the original per-file commit path for compatibility and diagnostic comparisons;
+their separate observation commit is reported as `observation_commit_ms`.
+These are bounded operational timings, without paths, identities or credentials,
+available only through the existing authenticated mesh transfer endpoints.
 
 Identity also advertises `validated-peer-v1`. Read responses include optional
 `validation:{version,short_code,sha256,bytes,namespace,source_generation,profile}`
