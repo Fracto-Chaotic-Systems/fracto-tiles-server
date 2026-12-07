@@ -18,6 +18,7 @@ import { validate_mesh_source } from "@fracto/sdk/terrain/Validation.js";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import { read_mesh_file } from "@fracto/sdk/terrain/Storage.js";
 import { MeshFileSync } from "../terrain/Sync.js";
+import { mesh_validation_receipt } from "@fracto/sdk/terrain/PeerValidation.js";
 
 const identity = { source_generation: "remote-default" };
 const source = Array.from({ length: 256 }, (_, x) =>
@@ -49,6 +50,123 @@ const legacy = (code) =>
       .digest("hex")
       .slice(0, 32),
   }).compressed;
+
+test("authenticated peer receipts skip numerical rebuilds only for exact current files; unknown proofs fall back", async (t) => {
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "fracto-peer-validation-"),
+  );
+  t.after(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const store = await new MeshInventoryStore({
+    root,
+    layout: "shortcode",
+    source_identity: identity,
+  }).initialize();
+  let reads = 0;
+  const sync = new MeshFileSync({
+    inventory_store: store,
+    capacity: async () => {},
+    read_tile: async () => {
+      reads++;
+      return source;
+    },
+  });
+  const bytes = encoded("00"),
+    record = {
+      short_code: "00",
+      status: "ready",
+      sha256: sha(bytes),
+      bytes: bytes.length,
+    };
+  const validation = mesh_validation_receipt("00", record, sync.identity());
+  const body = {
+    data: bytes.toString("base64"),
+    record,
+    expected: null,
+    validation,
+  };
+  for (const change of [
+    { version: 999 },
+    { short_code: "01" },
+    { sha256: "f".repeat(64) },
+    { bytes: 1 },
+    { namespace: "f".repeat(32) },
+    { source_generation: "other" },
+    { profile: {} },
+    { extra: true },
+  ]) {
+    await sync.validate("00", bytes, record, { ...validation, ...change });
+  }
+  assert.equal(
+    reads,
+    8,
+    "incompatible assertions require the full numerical check",
+  );
+  await sync.validate("00", bytes, record);
+  assert.equal(reads, 9, "no assertion requires the full check");
+  await sync.write("00", body);
+  assert.equal(reads, 9);
+  assert.equal(store.is_validated("00", record.sha256), true);
+  assert.deepEqual((await sync.read("00", record)).validation, validation);
+  const restarted = await new MeshInventoryStore({
+    root,
+    layout: "shortcode",
+    source_identity: identity,
+  }).initialize();
+  assert.equal(
+    restarted.is_validated("00", record.sha256),
+    true,
+    "accepted proof persists only after publication",
+  );
+  const corrupted = Buffer.from(bytes);
+  corrupted[0] ^= 1;
+  await assert.rejects(
+    sync.validate("01", corrupted, { ...record, short_code: "01" }, validation),
+    /mesh_checksum_mismatch/,
+  );
+  for (const options of [
+    { short_code: "02" },
+    { source_generation: "other" },
+    { namespace: "f".repeat(32) },
+    { bounds: { left: 1 } },
+  ]) {
+    const bad = encoded("01", options),
+      badRecord = {
+        ...record,
+        short_code: "01",
+        sha256: sha(bad),
+        bytes: bad.length,
+      };
+    await assert.rejects(
+      sync.write("01", {
+        data: bad.toString("base64"),
+        record: badRecord,
+        expected: null,
+        validation: mesh_validation_receipt("01", badRecord, sync.identity()),
+      }),
+      /mesh_source_mismatch|invalid_mesh_file/,
+    );
+  }
+  const malformed = gzipSync(Buffer.from("invalid mesh")),
+    badRecord = {
+      ...record,
+      short_code: "01",
+      sha256: sha(malformed),
+      bytes: malformed.length,
+    };
+  await assert.rejects(
+    sync.write("01", {
+      data: malformed.toString("base64"),
+      record: badRecord,
+      expected: null,
+      validation: mesh_validation_receipt("01", badRecord, sync.identity()),
+    }),
+    /invalid_mesh_file/,
+  );
+  await assert.rejects(fs.stat(path.join(root, "01.gz")), { code: "ENOENT" });
+  assert.equal(store.is_validated("01", badRecord.sha256), false);
+});
 
 test("mesh identity ignores coverage, index timestamps and storage mode, but binds numerical generation", () => {
   assert.equal(

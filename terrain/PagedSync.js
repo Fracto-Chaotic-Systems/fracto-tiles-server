@@ -342,7 +342,9 @@ export class PagedMeshSessions {
     this.check_batch(transfers.map((item) => item?.record));
     for (const item of transfers) {
       if (
-        Object.keys(item).sort().join() !== "data,expected,record" ||
+        !["data,expected,record", "data,expected,record,validation"].includes(
+          Object.keys(item).sort().join(),
+        ) ||
         item.record.status !== "ready" ||
         typeof item.data !== "string" ||
         item.data.length > Math.ceil(item.record.bytes / 3) * 4 ||

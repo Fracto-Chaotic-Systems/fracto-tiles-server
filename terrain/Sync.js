@@ -10,12 +10,18 @@ import {
 import { decode_terrain_mesh } from "@fracto/sdk/terrain/Cache.js";
 import { durable_replace } from "@fracto/sdk/terrain/DurableFile.js";
 import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Profile.js";
+import { validate_mesh_envelope } from "@fracto/sdk/terrain/Validation.js";
+import {
+  MESH_PEER_VALIDATION,
+  mesh_validation_receipt,
+  matches_peer_validation,
+} from "@fracto/sdk/terrain/PeerValidation.js";
 import {
   prepare_sharing_record,
   preserve_original,
   verify_sharing_mesh,
 } from "./SharingValidation.js";
-import {paged_mesh_router} from "./PagedSync.js";
+import { paged_mesh_router } from "./PagedSync.js";
 
 export const MAX_MESH_BYTES = 16 * 1024 * 1024;
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -214,7 +220,12 @@ export class MeshFileSync {
       namespace: this.store.inventory.namespace,
       source_generation: this.store.journal.source_identity?.source_generation,
       profile: TERRAIN_MESH_PROFILE,
-      ...(this.protocol_version === 3 ? {catalog_modes: ["metadata-v1"],transfer_modes:["batch-v1"]} : {}),
+      ...(this.protocol_version === 3
+        ? {
+            catalog_modes: ["metadata-v1"],
+            transfer_modes: ["batch-v1", MESH_PEER_VALIDATION],
+          }
+        : {}),
     };
   }
   async filename(code, create = false) {
@@ -261,11 +272,18 @@ export class MeshFileSync {
       await handle.close();
     }
   }
-  async validate(code, data, expected) {
+  async validate(code, data, expected, validation) {
     if (data.length > MAX_MESH_BYTES) throw fail("mesh_file_limit", 413);
     if (sha(data) !== expected.sha256 || data.length !== expected.bytes)
       throw fail("mesh_checksum_mismatch", 422);
     if (this.store.is_validated(code, expected.sha256)) return;
+    if (
+      this.protocol_version === 3 &&
+      matches_peer_validation(validation, code, expected, this.identity())
+    ) {
+      validate_mesh_envelope(data, code, this.store.journal.source_identity);
+      return;
+    }
     let metadata;
     try {
       metadata = decode_terrain_mesh(data, false).metadata;
@@ -290,9 +308,15 @@ export class MeshFileSync {
         await this.store.observe(code, { force: true });
       throw error;
     }
-    return { data: bytes.toString("base64") };
+    return {
+      data: bytes.toString("base64"),
+      ...(this.protocol_version === 3 &&
+      this.store.is_validated(code, record.sha256)
+        ? { validation: mesh_validation_receipt(code, record, this.identity()) }
+        : {}),
+    };
   }
-  async write(code, { data, record, expected }) {
+  async write(code, { data, record, expected, validation }) {
     if (
       typeof data !== "string" ||
       data.length > Math.ceil(MAX_MESH_BYTES / 3) * 4
@@ -300,7 +324,7 @@ export class MeshFileSync {
       throw fail("mesh_file_limit", 413);
     const bytes = Buffer.from(data, "base64");
     if (bytes.toString("base64") !== data) throw fail("invalid_mesh_file", 422);
-    await this.validate(code, bytes, record);
+    await this.validate(code, bytes, record, validation);
     return this.store.enqueue(async () => {
       const filename = await this.filename(code, true);
       let current = null;
@@ -338,7 +362,7 @@ export function create_mesh_file_sync_router(options) {
   const router = express.Router(),
     sync = new MeshFileSync(options);
   router.use(express.json({ limit: "24mb" }));
-  router.use("/paged-sessions",paged_mesh_router(sync));
+  router.use("/paged-sessions", paged_mesh_router(sync));
   router.post(
     "/identity",
     safe(async (_req, res) => res.json(sync.identity())),

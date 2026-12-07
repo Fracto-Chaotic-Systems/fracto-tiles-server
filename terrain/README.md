@@ -23,7 +23,7 @@ No complete mesh-tree scan is performed before paging the indexed inventory.
 The service uses `InventoryStore({backend:"sqlite"})`; startup migrates legacy
 metadata once without deleting it. See the SDK terrain README for storage details.
 
-`transfer_modes:["batch-v1"]` advertises bounded batch-read/batch-write routes
+`transfer_modes` includes `batch-v1` for bounded batch-read/batch-write routes
 under the reserved session. Each accepts at most eight distinct mesh records
 and 16 MiB aggregate compressed bytes. Independent source reads overlap inside
 the batch; file publication and inventory journal updates keep the existing
@@ -32,6 +32,20 @@ legacy retagging. Partial receiver success remains durable and deduplicates by
 checksum on retry. A failed batch waits for all active file operations before
 the lease can close. Page/reset and unrelated operations remain blocked while
 that batch is active. No inventory schema or source-validation rules change.
+
+Identity also advertises `validated-peer-v1`. Read responses include optional
+`validation:{version,short_code,sha256,bytes,namespace,source_generation,profile}`
+after the actual file matches a durable receipt. Single writes and batch transfer
+items accept that optional field. The coordinator forwards it only between peers
+advertising the capability and matching the complete receipt. All these routes
+require the private service token; remote access additionally requires the paired
+peer secret and ownership of the lease. This assertion trusts a configured peer,
+not a browser field. Matching assertions use SHA-256/length, bounded gzip/attribute
+layout/dimension checks and portable header identity checks instead of numerical
+reads/rebuilds. Missing, malformed or incompatible assertions use full validation.
+Unverified/stale source files still need full verification and safe repair before
+the sender emits an assertion; accepted imports receive their own durable receipt.
+No inventory schema changes are required; old peers retain the full-check path.
 
 Legacy mesh sync acquisition uses internal `/sessions/start` and
 `/sessions/:id/status` POST routes behind the service token. Scans reserve the
@@ -67,7 +81,8 @@ original bytes are retained with the same backup convention before publication.
 Each mesh earns a durable validation receipt once, bound to exact compressed
 SHA-256, source/profile namespace and validator version. New local builds earn
 proof through their acknowledged publication checksum; new imports and legacy
-files earn it after full source/geometry verification. Unchanged files then use
+files earn it after full source/geometry verification or the authenticated peer
+receipt path below. Unchanged files then use
 indexed metadata during preview and signature checks when preparing a copy, with no
 numerical reads, gzip payload reads or geometry reconstruction. Proof survives
 restart in the existing inventory snapshot/journal and is discarded on detected
@@ -76,7 +91,7 @@ An older installation without receipts validates incrementally while copying.
 Existing recovered meshes are retained; partial receipt progress is durable.
 
 Sender reads still checksum the actual bytes before transfer. New received bytes
-undergo full source validation before publication and receipt creation; identical
+undergo full source validation or peer envelope checks before receipt creation; identical
 retries reuse proof. Evidence found while reading refreshes the inventory instead
 of continuing to trust an old receipt. Known-invalid files are rebuilt by selected
 build jobs rather than reused. Validation failure never publishes the import;
