@@ -1,0 +1,554 @@
+import { create_terrain_cache_handlers } from "../terrain/Jobs.js";
+import { LevelPolicy } from "../terrain/LevelPolicy.js";
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import express from "express";
+import { once } from "node:events";
+import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
+import { build_browser_mesh } from "@fracto/sdk/terrain/BrowserMesh.js";
+import FractoUtil from "@fracto/sdk/FractoUtil.js";
+import { MeshFileSync } from "../terrain/Sync.js";
+import { Production } from "../terrain/Production.js";
+import { work_routes } from "../terrain/WorkRoutes.js";
+import { lifecycle_fixture, source } from "./mesh_lifecycle_helpers.js";
+
+const plan = (...codes) => ({
+  kind: "region",
+  region: {},
+  level: 2,
+  missing_tiles: [],
+  tiles: codes.map((short_code) => ({
+    short_code,
+    bounds: FractoUtil.bounds_from_short_code(short_code),
+  })),
+});
+function fixture(fn) {
+  return lifecycle_fixture(
+    "shortcode",
+    async ({ options, write, filename }) => {
+      await write("00");
+      const config = {
+        ...options,
+        backend: "sqlite",
+        source_identity: { source_generation: "active" },
+      };
+      let p,
+        store,
+        now = 0;
+      async function open() {
+        if (p) {
+          clearInterval(p.timer);
+          await store.close();
+        }
+        store = await new MeshInventoryStore(config).initialize();
+        p = new Production(
+          new MeshFileSync({
+            inventory_store: store,
+            read_tile: async () => source,
+            has_active_jobs: () => p.busy(),
+          }),
+          { now: () => now, leaseMs: 100, localDelay: 1000 },
+        );
+        const start = p.start.bind(p);
+        p.start = () => {
+          start();
+          clearInterval(p.timer);
+        };
+        clearInterval(p.timer);
+        return p;
+      }
+      try {
+        await fn(await open(), filename, open, (n) => (now = n));
+      } finally {
+        clearInterval(p.timer);
+        await store.close();
+      }
+    },
+  );
+}
+test("legacy assessment, protected original, restart, repeat and rollback", () =>
+  fixture(async (p, file, open) => {
+    const before = await fs.readFile(file("00"));
+    const run = async (action) =>
+      (await p.recovery.batch({ codes: ["00"], action }))[0].state;
+    assert.equal(p.recovery.eligible("00"), false);
+    await assert.rejects(run("apply"), /inspect/);
+    assert.equal(await run("inspect"), "recoverable");
+    assert.deepEqual(await fs.readFile(file("00")), before);
+    assert.equal(await run("apply"), "recovered");
+    assert.equal(p.store.is_validated("00"), true);
+    p = await open();
+    assert.equal(await run("apply"), "current");
+    assert.equal(await run("rollback"), "rolled_back");
+    assert.deepEqual(await fs.readFile(file("00")), before);
+    assert.equal(p.store.inventory.get("00").status, "stale");
+    assert.equal(await run("rollback"), "rolled_back");
+  }));
+test("unavailable sources held, numerical mismatches eligible only while source is unchanged", () =>
+  fixture(async (p) => {
+    const request = { codes: ["00"] };
+    p.sync.read_tile = async () => null;
+    assert.equal((await p.recovery.batch(request))[0].state, "held");
+    p.sync.read_tile = async () => Array(256).fill(Array(256).fill([9, 99]));
+    assert.equal((await p.recovery.batch(request))[0].state, "regenerate");
+    assert.ok(p.recovery.eligible("00"));
+    p.sync.read_tile = async () => source;
+    const { id } = p.enqueue(plan("00"));
+    assert.equal(await p.claim("a"), null);
+    assert.equal(p.get(id).held, 1);
+  }));
+test("lease expiry, restart, cancellation, stale token fencing and local fallback", () =>
+  fixture(async (p, file, open, time) => {
+    const { id } = p.enqueue(plan("00", "01", "02"));
+    assert.equal(p.get(id).held, 1);
+    const a = await p.claim("a"),
+      b = await p.claim("b");
+    assert.notEqual(a.metadata.short_code, b.metadata.short_code);
+    await assert.rejects(p.recovery.batch({ codes: ["00"] }), /busy/);
+    time(101);
+    await p.tick();
+    assert.throws(() => p.check(a.token, "a"), /inactive/);
+    const c = await p.claim("a");
+    p = await open();
+    assert.throws(() => p.check(c.token, "a"), /inactive/);
+    time(2000);
+    await p.tick();
+    await p.tick();
+    await p.tick();
+    assert.equal(p.get(id).created, 2);
+    assert.equal(p.get(id).status, "partial");
+    const manifest = JSON.parse(
+      await fs.readFile(path.join(p.store.root, p.get(id).result.manifest)),
+    );
+    assert.deepEqual(
+      manifest.tiles.map((t) => t.short_code),
+      ["01", "02"],
+    );
+    const j = p.enqueue(plan("03"));
+    const task = await p.claim("a");
+    await p.cancel(j.id);
+    assert.throws(() => p.check(task.token, "a"), /inactive/);
+    assert.equal(p.get(j.id).status, "cancelled");
+  }));
+test("authenticated HTTP work loop, exact validation and idempotent durable receipt", () =>
+  fixture(async (p) => {
+    const app = express();
+    app.use((req, res, next) => {
+      res.locals.enabledUser = { id: req.get("test-user") };
+      next();
+    });
+    app.use("/mesh-work", work_routes(p, new Set(["1", "2"])));
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const request = (endpoint, method = "POST", user = "1", body) =>
+      fetch(
+        "http://127.0.0.1:" + server.address().port + "/mesh-work/" + endpoint,
+        {
+          method,
+          headers: {
+            "test-user": user,
+            "Content-Type": "application/octet-stream",
+          },
+          body,
+        },
+      );
+    try {
+      const job = p.enqueue(plan("01"));
+      assert.equal((await request("claim", "POST", "3")).status, 403);
+      const task = await (await request("claim")).json(),
+        key = task.token + "/";
+      assert.equal((await request("claim")).status, 429);
+      assert.equal((await request(key + "source", "GET", "2")).status, 409);
+      assert.equal((await request(key + "renew")).status, 200);
+      const tile = await (await request(key + "source", "GET")).json();
+      const put = (data) => request(key + "result", "PUT", "1", data);
+      assert.equal((await put(Buffer.from("bad"))).status, 422);
+      const wrong = await build_browser_mesh(tile, {
+        ...task.metadata,
+        short_code: "02",
+      });
+      assert.equal((await put(wrong.compressed)).status, 422);
+      const { compressed } = await build_browser_mesh(tile, task.metadata);
+      const first = await put(compressed);
+      assert.equal(first.status, 200);
+      assert.deepEqual(
+        await (await put(compressed)).json(),
+        await first.json(),
+      );
+      assert.equal((await put(wrong.compressed)).status, 409);
+      await p.tick();
+      assert.ok(p.store.is_validated("01"));
+      assert.equal(p.get(job.id).status, "completed");
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }));
+test("recovery CLI checks baseline, resumes and rolls back through the owner", () =>
+  fixture(async (p) => {
+    const { recovery_routes } = await import("../terrain/WorkRoutes.js");
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const app = express();
+    app.use("/internal/mesh-recovery", recovery_routes(p));
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const f = path.join(p.store.root, "audit.json");
+      const inv = p.store.inventory;
+      const row = inv.get("00");
+      await fs.writeFile(
+        f,
+        JSON.stringify({
+          summary: {
+            identity: p.store.source_identity,
+            namespace: inv.namespace,
+            total: 1,
+            meta: { epoch: inv.epoch, revision: inv.revision },
+          },
+          records: [{ ...row, code: "00", source_present: true }],
+        }),
+      );
+      const run = async (action) =>
+        JSON.parse(
+          (
+            await promisify(execFile)(
+              process.execPath,
+              [
+                "scripts/recover_mesh_inventory.mjs",
+                f,
+                action,
+                f + "." + action,
+              ],
+              {
+                env: {
+                  ...process.env,
+                  FRACTO_TILES_PORT: String(server.address().port),
+                  FRACTO_INTERNAL_SERVICE_TOKEN: "fixture",
+                },
+              },
+            )
+          ).stdout,
+        );
+      assert.equal((await run("inspect")).levels["2"].recoverable, 1);
+      assert.equal((await run("apply")).levels["2"].recovered, 1);
+      assert.equal((await run("apply")).remaining, 0);
+      assert.equal((await run("rollback")).levels["2"].rolled_back, 1);
+      assert.equal(inv.get("00").sha256, row.sha256);
+      await assert.rejects(
+        p.recovery.batch({ codes: ["00"], epoch: "other" }),
+        /identity/,
+      );
+      await assert.rejects(
+        p.recovery.batch({ codes: ["00"], checksums: { "00": "bad" } }),
+        /baseline/,
+      );
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }));
+test("capacity failure leaves inventory and originals intact", () =>
+  fixture(async (p, file) => {
+    const bytes = await fs.readFile(file("00"));
+    const insufficient = async () => {
+      throw Object.assign(Error("capacity"), { code: "MESH_CAPACITY" });
+    };
+    p.sync.capacity = insufficient;
+    await p.recovery.batch({ codes: ["00"] });
+    await assert.rejects(
+      p.recovery.batch({ codes: ["00"], action: "apply" }),
+      /capacity/,
+    );
+    assert.deepEqual(await fs.readFile(file("00")), bytes);
+    assert.equal(p.store.journal.pending.size, 0);
+    const job = p.enqueue(plan("01"));
+    const task = await p.claim("a");
+    const result = await build_browser_mesh(source, task.metadata);
+    await assert.rejects(
+      p.submit(task.token, "a", Buffer.from(result.compressed)),
+      /capacity/,
+    );
+    assert.equal(p.get(job.id).status, "failed");
+    assert.equal(p.store.inventory.has("01"), false);
+  }));
+test("restart between inventory commit and acknowledgement restores one durable receipt", () =>
+  fixture(async (p, file, open) => {
+    const job = p.enqueue(plan("01"));
+    const task = await p.claim("browser");
+    const bytes = Buffer.from(
+      (await build_browser_mesh(source, task.metadata)).compressed,
+    );
+    // Simulate process loss just before the counters and receipt are committed.
+    p.complete = () => {
+      throw Error("interrupted");
+    };
+    p.retry = () => {};
+    await assert.rejects(p.submit(task.token, "browser", bytes), /interrupted/);
+    const before = p.store.inventory.revision;
+    p = await open();
+    const saved = await p.submit(task.token, "browser", bytes);
+    assert.equal(saved.sha256, p.store.inventory.get("01").sha256);
+    assert.equal(p.store.inventory.revision, before);
+    assert.equal(p.get(job.id).created, 1);
+    assert.equal(await p.claim("browser"), null);
+    await p.tick();
+    assert.equal(p.get(job.id).status, "completed");
+  }));
+test("released leases fall back to local, stale attempts cannot publish", () =>
+  fixture(async (p, file, open, time) => {
+    const { id } = p.enqueue(plan("01"));
+    for (let i = 0; i < 2; i++) {
+      const { token } = await p.claim("browser");
+      p.release(token, "browser");
+      await assert.rejects(
+        p.submit(token, "browser", Buffer.alloc(1)),
+        /inactive/,
+      );
+    }
+    assert.equal(await p.claim("browser"), null);
+    time(2000);
+    await p.tick();
+    await p.tick();
+    assert.equal(p.get(id).status, "completed");
+  }));
+test("production overview separates recovery, leases and paused work across restart", () =>
+  fixture(async (p, file, open, time) => {
+    await p.recovery.batch({ codes: ["00"] });
+    const job = p.enqueue(plan("00", "01", "02"));
+    const task = await p.claim("browser");
+    p.pause(job.id, true);
+    assert.equal(await p.claim("other"), null);
+    const { job: status, recovery } = p.overview();
+    assert.equal(recovery.recoverable, 1);
+    assert.equal(status.clients, 1);
+    assert.equal(status.held, 1);
+    assert.equal(status.queued, 1);
+    assert.equal(status.leased, 1);
+    const { compressed } = await build_browser_mesh(source, task.metadata);
+    await p.submit(task.token, "browser", Buffer.from(compressed));
+    assert.equal(p.overview().job.bytes, compressed.byteLength);
+    p = await open();
+    time(3000);
+    await p.tick();
+    assert.equal(p.overview().job.paused, true);
+    assert.equal(p.overview().job.created, 1);
+    assert.throws(() => p.pause("wrong", false), /active/);
+    p.pause(job.id, false);
+    await p.tick();
+    await p.tick();
+    assert.equal(p.get(job.id).status, "partial");
+    assert.equal(p.overview().job, null);
+  }));
+function indexed(...codes) {
+  return (level) => ({
+    columns: codes
+      .filter((c) => c.length === level)
+      .map((short_code) => {
+        const { left, bottom } = FractoUtil.bounds_from_short_code(short_code);
+        return { left, tiles: [{ bottom, short_code }] };
+      }),
+  });
+}
+test("automation discovers new work, skips unresolved legacy codes and honors cancellation", () =>
+  fixture(async (p) => {
+    p.targets.getLevel = indexed("00", "01", "02", "010");
+    assert.equal(await p.claim("manual"), null);
+    const first = await p.claim("auto", true);
+    assert.equal(first.metadata.short_code, "01");
+    assert.equal(p.active.total, 2);
+    assert.equal((await p.claim("other", true)).metadata.short_code, "02");
+    await p.cancel(first.job_id);
+    assert.ok(p.targets.view().paused);
+    assert.equal(await p.claim("auto", true), null);
+  }));
+test("manager priorities and mirrored region persist, changing a target does not replace active work", () =>
+  fixture(async (p, file, open) => {
+    const add = {
+      action: "add",
+      priority: "last",
+      first: 2,
+      last: 2,
+      region: null,
+    };
+    p.targets.change({ ...add, revision: 0 });
+    const region = {
+      focal_point: { x: -0.75, y: -1.75 },
+      scope: 0.4,
+      aspect_ratio: 1,
+    };
+    let q = p.targets.change({
+      ...add,
+      first: 3,
+      last: 4,
+      revision: 1,
+      region,
+    });
+    assert.equal(q.targets.length, 2);
+    assert.throws(() => p.targets.change({ ...add, revision: 1 }), /changed/);
+    assert.throws(
+      () => p.targets.change({ ...add, first: 3, revision: 2 }),
+      /range/,
+    );
+    q = p.targets.change({ action: "up", revision: 2, id: q.targets[1].id });
+    p = await open();
+    assert.equal(p.targets.view().targets[0].first, 3);
+    p.targets.getLevel = indexed("00", "01", "010", "011");
+    const task = await p.claim("auto", true);
+    assert.equal(task.metadata.short_code, "010");
+    assert.equal(p.active.total, 1);
+    assert.equal(p.active.target_id, q.targets[0].id);
+    const row = p.db
+      .prepare("select tile from production_tiles where job=?")
+      .get(task.job_id);
+    assert.equal(JSON.parse(row.tile).instances[0].mirror_y, true);
+    p.targets.change({
+      action: "remove",
+      id: q.targets[0].id,
+      revision: q.revision,
+    });
+    const result = await build_browser_mesh(source, task.metadata);
+    await p.submit(task.token, "auto", Buffer.from(result.compressed));
+    await p.tick();
+    assert.equal((await p.claim("auto", true)).metadata.short_code, "01");
+  }));
+test("empty priority queue stays empty, paused discovery allows submitted work", () =>
+  fixture(async (p) => {
+    p.targets.getLevel = indexed("01");
+    p.targets.change({ revision: 0, action: "remove", id: "default" });
+    assert.equal(await p.claim("a", true), null);
+    p.targets.change({
+      revision: 1,
+      action: "add",
+      first: 2,
+      last: 2,
+      region: null,
+      priority: "first",
+    });
+    p.targets.change({ revision: 2, action: "pause" });
+    assert.equal(await p.claim("a", true), null);
+    const job = p.enqueue(plan("03"));
+    assert.equal((await p.claim("a", true)).job_id, job.id);
+  }));
+test("canary limits, mixed local publication and an emergency drain preserve completed work", () =>
+  fixture(async (p, file, open, time) => {
+    p.browserPrefix = "01";
+    p.browserLimit = 1;
+    p.targets.getLevel = indexed("01", "02");
+    assert.equal(await p.claim("a", true), null);
+    const job = p.enqueue(plan("02", "01", "03"));
+    const first = await p.claim("a");
+    assert.equal(first.metadata.short_code, "01");
+    assert.equal(await p.claim("b"), null);
+    time(50);
+    p.localAt = 0;
+    await p.tick();
+    assert.equal(p.store.inventory.has_ready("02"), true);
+    await p.drainBrowsers();
+    assert.equal(await p.claim("b"), null);
+    assert.throws(() => p.check(first.token, "a"), /inactive/);
+    await assert.rejects(
+      p.submit(first.token, "a", Buffer.alloc(1)),
+      /inactive/,
+    );
+    await p.tick();
+    await p.tick();
+    await p.tick();
+    assert.equal(p.get(job.id).status, "completed");
+    assert.equal(p.get(job.id).created, 3);
+    for (const code of ["01", "02", "03"])
+      assert.ok(p.store.is_validated(code));
+  }));
+test("a validated ready read bypasses unrelated writes, changed files still trigger observation", () =>
+  fixture(async (p, file) => {
+    const { create_mesh_handler } = await import("../terrain/Access.js");
+    await p.recovery.batch({ codes: ["00"] });
+    await p.recovery.batch({ codes: ["00"], action: "apply" });
+    let observations = 0;
+    const observe = p.store.observe.bind(p.store);
+    p.store.observe = (...args) => {
+      observations++;
+      return observe(...args);
+    };
+    const read = create_mesh_handler({
+      root: p.store.root,
+      layout: p.store.layout,
+      source_identity: p.store.source_identity,
+      inventory_store: p.store,
+    });
+    const res = {
+      setHeader() {},
+      send() {},
+      status(code) {
+        this.code = code;
+        return this;
+      },
+      json() {},
+    };
+    await read({ params: { short_code: "00" } }, res);
+    assert.equal(observations, 0);
+    await fs.writeFile(file("00"), Buffer.from("damaged"));
+    await read({ params: { short_code: "00" } }, res);
+    assert.equal(observations, 1);
+    assert.equal(res.code, 503);
+    assert.equal(p.store.inventory.get("00").status, "invalid");
+  }));
+
+test("level policy limits manual jobs, priorities and automated claims before scanning", () =>
+  fixture(async (p) => {
+    const policy = (p.store.levelPolicy = new LevelPolicy(p.store));
+    const apply = (body) =>
+      policy.apply(
+        {
+          id: policy.id,
+          revision: policy.state.revision,
+          partner: "peer",
+          ...body,
+        },
+        () => p.busy(),
+      );
+    apply({ action: "prepare", levels: [3], other: [2] });
+    apply({ action: "commit" });
+    assert.throws(() => p.enqueue(plan("01")), /mesh_level_not_assigned/);
+    assert.throws(
+      () =>
+        p.targets.change({
+          action: "add",
+          revision: 0,
+          first: 2,
+          last: 2,
+          priority: "last",
+          region: null,
+        }),
+      /No assigned/,
+    );
+    const handlers = create_terrain_cache_handlers({
+      inventory_store: { levelPolicy: policy },
+    });
+    const res = {
+      status(n) {
+        assert.equal(n, 409);
+        return this;
+      },
+      json(value) {
+        return value.error;
+      },
+    };
+    assert.equal(
+      handlers.start_region({ body: { level: 2 } }, res),
+      "mesh_level_not_assigned",
+    );
+    const scanned = [];
+    p.targets.getLevel = (n) => {
+      scanned.push(n);
+      return indexed("01", "010")(n);
+    };
+    assert.equal((await p.claim("auto", true)).metadata.short_code, "010");
+    assert.deepEqual(scanned, [3]);
+    assert.throws(
+      () => apply({ action: "prepare", levels: [2], other: [3] }),
+      /mesh_jobs_active/,
+    );
+  }));
