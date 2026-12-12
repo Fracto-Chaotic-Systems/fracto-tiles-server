@@ -50,6 +50,7 @@ export function create_terrain_cache_handlers({
       ).flatMap((column) => column.tiles.map((tile) => tile.short_code)),
     ),
   get_level = (level) => FractoIndexedTiles.get_set_level("indexed", level),
+  production,
   create_worker,
   timeout_ms,
 } = {}) {
@@ -61,7 +62,7 @@ export function create_terrain_cache_handlers({
     timeout_ms,
   });
   return {
-    has_active_jobs: () => queue.busy(),
+    has_active_jobs: () => queue.busy() || Boolean(production?.busy()),
     start: async (req, res) => {
       const id = Number(req.body?.bailiwick_id);
       if (!Number.isSafeInteger(id) || id <= 0)
@@ -73,11 +74,25 @@ export function create_terrain_cache_handlers({
             status: 404,
           });
         const level = terrain_level(terrain_region(record), 1000);
+        inventory_store?.levelPolicy?.require(level);
         const plan = plan_terrain_tiles(record, get_codes(level), 1000);
         if (!plan.tiles.length)
           return res.status(422).json({
             error: "No indexed source tiles meet the minimum resolution",
           });
+        if (
+          production &&
+          (production.busy() ||
+            plan.tiles.some(
+              (t) =>
+                !inventory_store.inventory.has_ready(t.short_code) &&
+                (inventory_store.inventory.has(t.short_code) ||
+                  !production.recovery.eligible(t.short_code)),
+            ))
+        )
+          return res
+            .status(409)
+            .json({ error: "Mesh production or legacy review pending" });
         return res.status(202).json({ job: queue.enqueue(plan) });
       } catch (error) {
         return failure(res, error);
@@ -87,24 +102,31 @@ export function create_terrain_cache_handlers({
       if (!inventory_store)
         return res.status(503).json({ error: "Mesh inventory unavailable" });
       try {
+        inventory_store.levelPolicy?.require(req.body?.level);
         const plan = plan_mesh_transform(
           req.body,
           get_level(req.body?.level),
           inventory_store.inventory,
         );
-        return res.status(202).json({ job: queue.enqueue(plan) });
+        if (production && queue.busy())
+          return res.status(409).json({ error: "Local queue busy" });
+        return res
+          .status(202)
+          .json({ job: (production ?? queue).enqueue(plan) });
       } catch (error) {
         return failure(res, error);
       }
     },
     status: (req, res) => {
-      const job = queue.get(req.params.id);
+      const job = production?.get(req.params.id) ?? queue.get(req.params.id);
       return job
         ? res.json({ job })
         : res.status(404).json({ error: "Terrain cache job not found" });
     },
     cancel: async (req, res) => {
-      const job = await queue.cancel(req.params.id);
+      const job = await (
+        production?.get(req.params.id) ? production : queue
+      ).cancel(req.params.id);
       return job
         ? res.json({ job })
         : res.status(404).json({ error: "Terrain cache job not found" });

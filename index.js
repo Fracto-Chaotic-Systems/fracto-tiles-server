@@ -1,3 +1,7 @@
+import {LevelPolicy, level_handler} from "./terrain/LevelPolicy.js";
+import { Production } from "./terrain/Production.js";
+import { MeshFileSync } from "./terrain/Sync.js";
+import { work_routes, recovery_routes } from "./terrain/WorkRoutes.js";
 import express from 'express'
 import {create_service_cors} from '@fracto/sdk/utils/Cors.js'
 import chalk from 'chalk'
@@ -64,13 +68,46 @@ const mesh_source_identity = {
    source_generation: process.env.FRACTO_TILE_SOURCE_GENERATION || 'remote-default',
 }
 const mesh_inventory = await new MeshInventoryStore({source_identity: mesh_source_identity, backend: 'sqlite'}).initialize()
+mesh_inventory.levelPolicy = new LevelPolicy(mesh_inventory)
 const mesh_levels = mesh_inventory.inventory.summary().levels
 for (const {level, ready, total, stale, invalid} of mesh_levels) {
    console.log(`Mesh inventory level ${level}: ${ready}/${total}/${stale}/${invalid}`)
 }
 if (!mesh_levels.length) console.log('Mesh inventory: no meshes')
-const terrain_cache = create_terrain_cache_handlers({source_identity: mesh_source_identity, inventory_store: mesh_inventory})
+const production =
+  process.env.FRACTO_MESH_PRODUCTION === "true"
+    ? new Production(
+        new MeshFileSync({
+          inventory_store: mesh_inventory,
+          has_active_jobs: () => terrain_cache.has_active_jobs(),
+          read_tile: async (code) => {
+            try {
+              return await FractoTileCache.get_tile(code);
+            } finally {
+              FractoTileCache.release_tile(code);
+            }
+          },
+        }),
+        {
+           getLevel: level => FractoIndexedTiles.get_set_level('indexed',level),
+           browserLimit: Number(process.env.FRACTO_MESH_BROWSER_LIMIT ?? 1),
+           browserPrefix: process.env.FRACTO_MESH_BROWSER_PREFIX || '',
+        },
+      )
+    : null;
+if (production)
+  app.use(
+    "/internal/mesh-recovery",
+    require_internal_service,
+    recovery_routes(production),
+  );
+if (production) app.post('/internal/mesh-production/drain',require_internal_service,async (_req,res)=>{
+   await production.drainBrowsers()
+   res.json({browserLimit:0})
+})
+const terrain_cache = create_terrain_cache_handlers({production, source_identity: mesh_source_identity, inventory_store: mesh_inventory})
 const handle_mesh = create_mesh_handler({source_identity: mesh_source_identity, inventory_store: mesh_inventory})
+app.post('/internal/mesh-sync/levels', require_internal_service, express.json({limit:'4kb'}), level_handler(mesh_inventory.levelPolicy, terrain_cache.has_active_jobs, production))
 app.use('/internal/mesh-sync', require_internal_service, create_mesh_file_sync_router({
    inventory_store: mesh_inventory,
    has_active_jobs: terrain_cache.has_active_jobs,
@@ -105,6 +142,19 @@ app.listen(FRACTO_TILES_PORT, () => {
 
 app.get('/', handle_main_status)
 app.use((req, res, next) => req.path === '/' ? next() : require_enabled_user_if_configured(req, res, next))
+const mesh_operators = new Set((process.env.FRACTO_MESH_OPERATOR_IDS || '').split(',').map(id => id.trim()).filter(Boolean))
+app.get('/mesh-production', (_req,res) => {
+   const {ready, stale, invalid} = mesh_inventory.inventory.summary()
+   const id = res.locals.enabledUser?.id
+   res.set('Cache-Control', 'no-store').json({
+      enabled: Boolean(production),
+      allowed: Boolean(production?.browserLimit && id != null && mesh_operators.has(String(id))),
+      assigned_levels: mesh_inventory.levelPolicy.levels,
+      assignment_pending: mesh_inventory.levelPolicy.state.pending,
+      ready, stale, invalid, ...production?.overview(),
+   })
+})
+if (production) app.use('/mesh-work', work_routes(production, mesh_operators))
 const numerical_tiles = create_tile_handlers({
    get_level: level => FractoIndexedTiles.get_set_level('indexed', level),
    get_tile: code => FractoTileCache.get_tile(code),

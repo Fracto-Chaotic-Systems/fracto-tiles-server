@@ -1,0 +1,70 @@
+import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { gunzipSync } from "node:zlib";
+import { encode_terrain_mesh } from "@fracto/sdk/terrain/Cache.js";
+import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
+import { pack_terrain_mesh } from "@fracto/sdk/terrain/Pack.js";
+import { validate_mesh_source } from "@fracto/sdk/terrain/Validation.js";
+
+// One reusable CPU lane keeps gzip and numerical comparisons off the HTTP event loop.
+function compute({ operation, json, metadata, code, identity, bytes }) {
+  const tile = JSON.parse(json);
+  if (operation === "recover")
+    return validate_mesh_source(Buffer.from(bytes), code, tile, identity, {
+      allow_legacy: true,
+    });
+  const geometry = build_terrain_tile(tile);
+  if (operation === "build")
+    return encode_terrain_mesh(geometry, metadata).compressed;
+  const raw = gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 });
+  if (!raw.equals(pack_terrain_mesh(geometry, metadata))) return false;
+  return {
+    raw_bytes: raw.length,
+    vertex_count: geometry.vertex_count,
+    triangle_count: geometry.triangle_count,
+    source_sha256: geometry.source_sha256,
+  };
+}
+if (!isMainThread)
+  parentPort.on("message", (task) => {
+    try {
+      parentPort.postMessage({ result: compute(task) });
+    } catch (e) {
+      parentPort.postMessage({ error: e.code || "invalid_mesh" });
+    }
+  });
+let worker,
+  chain = Promise.resolve();
+export function compute_mesh(task) {
+  const next = chain.then(
+    () =>
+      new Promise((resolve, reject) => {
+        const w = (worker ??= new Worker(new URL(import.meta.url)));
+        w.ref();
+        const timer = setTimeout(() => w.terminate(), 30000);
+        function cleanup() {
+          clearTimeout(timer);
+          w.off("message", message);
+          w.off("error", failure);
+          w.off("exit", failure);
+          w.unref();
+        }
+        function failure() {
+          cleanup();
+          worker = null;
+          reject(Error("mesh worker stopped"));
+        }
+        function message({ error, result }) {
+          cleanup();
+          if (error)
+            reject(Object.assign(Error(error), { code: error, status: 422 }));
+          else resolve(result);
+        }
+        w.once("message", message);
+        w.once("error", failure);
+        w.once("exit", failure);
+        w.postMessage(task);
+      }),
+  );
+  chain = next.catch(() => {});
+  return next;
+}

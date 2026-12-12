@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { read_mesh_file } from "@fracto/sdk/terrain/Storage.js";
 
 /** Meshes are prebuilt; reads never trigger generation or numerical downloads. */
@@ -14,7 +15,14 @@ export function create_mesh_handler(options = {}) {
           include_attributes: false,
         },
       );
-      await inventory_store?.observe(req.params.short_code);
+      // A validated read of the exact indexed bytes needs no writer queue slot.
+      // Changed, missing or invalid files still go through normal observation.
+      const record = inventory_store?.inventory?.get?.(req.params.short_code);
+      if (
+        record?.status !== "ready" ||
+        record.sha256 !== createHash("sha256").update(compressed).digest("hex")
+      )
+        await inventory_store?.observe(req.params.short_code);
       res.setHeader("Content-Type", "application/gzip");
       // The gzip file is the binary asset, not HTTP content encoding.
       res.setHeader("Cache-Control", "no-cache");
