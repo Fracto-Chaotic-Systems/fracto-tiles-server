@@ -1,0 +1,235 @@
+import { setImmediate as yieldTurn } from "node:timers/promises";
+import {
+  check_mesh_record,
+  compatible_meshes,
+  MESH_BATCH_BYTES,
+  MESH_BATCH_FILES,
+  mesh_sync_error as fail,
+} from "@fracto/sdk/terrain/SyncProtocol.js";
+import {
+  mesh_validation_receipt,
+  matches_peer_validation,
+} from "@fracto/sdk/terrain/PeerValidation.js";
+import { validate_mesh_envelope } from "@fracto/sdk/terrain/Validation.js";
+import { publish, digest } from "./LegacyRecovery.js";
+import { ReplicationQueue } from "./ReplicationQueue.js";
+
+import { CHECK_SIZE } from "./Reconciliation.js";
+function check(records, probe = false) {
+  if (
+    !Array.isArray(records) ||
+    !records.length ||
+    records.length > (probe ? CHECK_SIZE : MESH_BATCH_FILES)
+  )
+    throw fail("mesh_transfer_limit", 413);
+  const codes = new Set();
+  let bytes = 0;
+  for (const r of records) {
+    check_mesh_record(r);
+    if (
+      typeof r.short_code !== "string" ||
+      typeof r.sha256 !== "string" ||
+      r.status !== "ready" ||
+      codes.has(r.short_code)
+    )
+      throw fail("invalid_mesh_request", 400);
+    codes.add(r.short_code);
+    bytes += r.bytes;
+  }
+  if (!probe && bytes > MESH_BATCH_BYTES)
+    throw fail("mesh_transfer_limit", 413);
+}
+
+export class MeshReplication {
+  constructor(sync, peers, production, now, defaults) {
+    this.sync = sync;
+    this.store = sync.store;
+    this.production = production;
+    this.yieldToDelivery = new Set();
+    this.queue = new ReplicationQueue(sync.store, peers, now, defaults);
+  }
+  claim({ peer, reconcile }) {
+    this.queue.check(peer);
+    if (this.store.sync_owner) return { records: [] };
+    // Slow polls and failed checks must always leave a turn for deliveries.
+    const audit =
+      !this.yieldToDelivery.delete(peer) &&
+      reconcile &&
+      this.queue.reconciliation.next(peer);
+    if (audit) {
+      this.yieldToDelivery.add(peer);
+      return { records: [], audit, identity: this.sync.identity() };
+    }
+    return { ...this.queue.claim(peer), identity: this.sync.identity() };
+  }
+  async read({ peer, lease, records }) {
+    check(records);
+    const files = [];
+    for (const record of records) {
+      const code = record.short_code;
+      if (!this.queue.owns(peer, lease, record))
+        throw fail("mesh_snapshot_changed");
+      // Leave unreadable items for retry without starving other valid tiles.
+      if (!this.store.is_validated(code, record.sha256)) continue;
+      let bytes;
+      try {
+        bytes = await this.sync.read_bytes(await this.sync.filename(code));
+      } catch {
+        continue;
+      }
+      if (
+        bytes.length !== record.bytes ||
+        digest(bytes) !== record.sha256 ||
+        !this.store.is_validated(code, record.sha256)
+      )
+        continue;
+      files.push({
+        record,
+        data: bytes.toString("base64"),
+        validation: mesh_validation_receipt(code, record, this.sync.identity()),
+      });
+    }
+    return { files };
+  }
+  busy(code) {
+    const job = this.production?.active;
+    return (
+      this.store.sync_owner ||
+      this.store.journal.pending.has(code) ||
+      (job
+        ? this.store.journal.db
+            .prepare(
+              "SELECT 1 FROM production_tiles WHERE job=? AND code=? AND state IN ('pending','leased')",
+            )
+            .get(job.id, code)
+        : this.sync.has_active_jobs())
+    );
+  }
+  async inspect(record, probe = false) {
+    const code = record.short_code;
+    if (this.busy(code)) return "retry";
+    const current = this.store.inventory.get(code);
+    if (!current) return "missing";
+    if (
+      current.status !== "ready" ||
+      current.sha256 !== record.sha256 ||
+      current.compressed_bytes !== record.bytes
+    )
+      return "conflict";
+    // A crash after replacement can leave the bytes without a receipt.
+    // Request a fresh authenticated payload before restoring that receipt.
+    if (!this.store.is_validated(code, record.sha256)) return "missing";
+    try {
+      const name = await this.sync.filename(code);
+      if (probe) {
+        return this.store.enqueue(async () => {
+          if (this.busy(code) || !this.store.is_validated(code, record.sha256))
+            return "retry";
+          const change = await this.store.observation_event(code, false, false);
+          if (change && change.record === null) return "missing";
+          if (change && change.record?.sha256 !== record.sha256)
+            return "conflict";
+          return "duplicate";
+        });
+      }
+      const bytes = await this.sync.read_bytes(name);
+      return bytes.length === record.bytes &&
+        digest(bytes) === record.sha256 &&
+        this.store.is_validated(code, record.sha256)
+        ? "duplicate"
+        : "conflict";
+    } catch (error) {
+      if (error.code === "ENOENT") return "missing";
+      throw error;
+    }
+  }
+  async storeFile({ record, data, validation }) {
+    const code = record.short_code;
+    if (
+      typeof data !== "string" ||
+      data.length !== Math.ceil(record.bytes / 3) * 4 ||
+      !matches_peer_validation(validation, code, record, this.sync.identity())
+    )
+      throw fail("invalid_mesh_file", 422);
+    const bytes = Buffer.from(data, "base64");
+    if (
+      bytes.length !== record.bytes ||
+      bytes.toString("base64") !== data ||
+      digest(bytes) !== record.sha256
+    )
+      throw fail("mesh_checksum_mismatch", 422);
+    validate_mesh_envelope(bytes, code, this.store.journal.source_identity);
+    // No network I/O or catalog scan under the owner's lock. Recheck at
+    // publication because generation may have won the race since the offer.
+    return this.store.enqueue(async () => {
+      const status = await this.inspect(record);
+      if (status !== "missing") return status;
+      this.store.replicaCode = code;
+      try {
+        // Under the owner queue, reconcile a missing path or interrupted
+        // receipt only for the expected checksum. Never replace other bytes.
+        const existing = this.store.inventory.get(code);
+        if (this.busy(code) || (existing && existing.sha256 !== record.sha256))
+          return "retry";
+        try {
+          await this.sync.filename(code);
+        } catch (e) {
+          if (e.code !== "ENOENT") throw e;
+        }
+        const change = await this.store.observation_event(code, false, true);
+        if (this.busy(code)) return "retry";
+        if (
+          change?.record &&
+          (change.record.sha256 !== record.sha256 ||
+            change.record.status !== "ready")
+        )
+          return "conflict";
+        if (change) await this.store.journal.append(change);
+        if (this.store.inventory.has(code)) {
+          await this.store.confirm_validation_file(code, record.sha256);
+          return "duplicate";
+        }
+        await publish(this.sync, code, bytes, undefined, () => {
+          if (this.busy(code)) throw fail("mesh_jobs_active");
+        });
+        return "stored";
+      } catch (e) {
+        if (e.message === "unindexed mesh exists") return "conflict";
+        throw e;
+      } finally {
+        delete this.store.replicaCode;
+      }
+    });
+  }
+  async receive({ identity, records, files }, write, probe = false) {
+    compatible_meshes(this.sync.identity(), identity);
+    if (write) {
+      if (!Array.isArray(files) || files.length > MESH_BATCH_FILES)
+        throw fail("invalid_mesh_request", 400);
+      records = files.map((f) => f?.record);
+    }
+    check(records, probe);
+    const results = [];
+    for (const [i, r] of records.entries()) {
+      let status;
+      try {
+        status = write
+          ? await this.storeFile(files[i])
+          : await this.inspect(r, probe);
+      } catch (e) {
+        // A bad member of a group must not discard successful receipts.
+        if (
+          records.length === 1 &&
+          (e.status === 422 ||
+            e.code === "invalid_mesh_file" ||
+            e.code === "mesh_source_mismatch")
+        )
+          throw e;
+        status = "retry";
+      }
+      results.push({ code: r.short_code, sha256: r.sha256, status });
+      await yieldTurn();
+    }
+    return { results };
+  }
+}

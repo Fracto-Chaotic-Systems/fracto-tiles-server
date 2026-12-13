@@ -199,3 +199,113 @@ GET /mesh_terrain accepts focal_point_x, focal_point_y, scope, aspect_ratio (def
 Startup logs print one line per populated level as `Mesh inventory level N: ready/total/stale/invalid`. The full inventory metadata object is not dumped to the console. Empty inventories print `Mesh inventory: no meshes`.
 
 Runtime terrain manifests also include ready child quartets per parent placement (one additional level only). Availability requires all four children to be current and ready; missing or stale children keep the parent as the only candidate. Child records expose only shortcode, bounds, checksum and mirrored placements. Asset loading and camera-based selection belong to the browser.
+
+## Mesh failure registry
+
+`MeshFailures.js` stores one row per mesh namespace and tile code in the owner's
+SQLite journal, outside the 50-job receipt window. Production updates the row in
+the same transaction as each terminal tile outcome. Attempts count leases in
+unsuccessful jobs, including the final local attempt. A preflight hold can have
+zero attempts. Transient browser errors, cancelled work and service-wide outages
+do not imply a defective tile. No source files, credentials or exception traces
+are copied to the registry. A subsequent successful creation or reuse resolves
+the entry. A new terminal failure reopens it and replaces the last diagnostic.
+
+First startup per namespace imports retained failed and held rows, skipping
+ready inventory. Imported timestamps use the job start time. Expired receipts
+and old manifests are not scanned. Dismissal removes a record from the open
+view without changing discovery, inventory or legacy protection.
+
+Both routes use the existing mesh-work operator and opted-in lab authorization.
+The v1 JSON contract is additive. Unauthorized callers receive 403, invalid
+filters/actions 400, stale records, busy inventory or protected retries 409,
+and unexpected failures 503.
+
+- `GET /mesh-work/failures?status=open&page=0` returns rows, total, page,
+  queued and retryableCount. Pages contain up to 25 records in descending
+  failure time order. Open includes queued work. Other filters are dismissed
+  and resolved. Each row includes code, level, job, reason, diagnostic,
+  attempts, first_at, last_at, closed_at (epoch milliseconds or null),
+  status, assigned, ready and retryable. Diagnostics use controlled keys.
+- `POST /mesh-work/failures` accepts at most 2 KiB of JSON. Send action
+  retry, dismiss or reopen with code and the displayed job ID, or retry-all
+  alone. The response count reports accepted records. Refresh before repeating
+  a request after a lost response. A second submission cannot duplicate an
+  already queued record.
+
+Retry all selects open exhausted failures across all pages on assigned levels.
+Legacy holds require separate review and can be retried individually once
+eligible. Explicit retries wait for the current production job and use ordinary
+validated production jobs of up to 64 tiles at one level. Existing ready files
+are rechecked for reuse. A new failure stays open for the next explicit pass.
+Cancellation or a service stop returns unstarted requests to open. An active
+persisted production job resumes through normal restart recovery.
+
+## Incremental mesh replication
+
+When configured, ReplicationQueue.js installs connection-local SQLite
+triggers on validation receipt insertion and update. The receipt and a
+mesh_outbox entry per destination commit together. The primary key is the
+configured peer key, namespace and tile code. A new checksum replaces the
+old pending version, invalidating its lease. Each row tracks the latest
+delivery state, attempt count, due time and outcome. Delivery does not depend
+on production job retention. Ordinary observations without a receipt, manual
+sync sessions and incoming replica writes do not create delivery work.
+
+ReplicationSettings.js persists local settings by trusted peer key. POST
+status takes a peer key and returns settings and stats. POST save takes peer
+and settings with enabled (boolean), direction (both, send or receive), batch
+(1–8 meshes), parallel (1–2 requests), retry (5–3600 seconds), and revision.
+Unknown peers get 403, invalid values 400 and stale revisions 409. Settings
+and the temporary destination list change together. Switching off sending
+retains queued records. Receipt authorization is checked independently.
+
+Acknowledged transfer counts, duplicates, deferred or failed attempts, bytes
+and timestamps are stored per peer and mesh namespace. The 60-second rate
+in bytes per second resets on service restart. Pending includes active leases.
+Replay of a completed lease cannot add a second delivery to the totals.
+
+Replication.js runs behind the internal service token under
+`/internal/mesh-sync/replication`. POST claim accepts a peer key and returns
+up to eight records totaling at most 16 MiB, an identity and a five-minute
+lease when work is available. POST read takes peer, lease and the requested
+subset of records. Only current validated bytes with matching checksums
+are returned, as files with validation receipts. POST finish takes peer,
+lease and results containing code, sha256 and status. The count reports
+acknowledged rows. Late or replayed acknowledgements have no effect.
+The first retry uses the configured delay (60 seconds by default).
+Repeated failures back off up to 16 times that delay, capped at one hour.
+Expired leases become claimable after restarts. Different bytes require
+manual review.
+
+The private offer and receive routes implement the authenticated protocol
+documented in the admin service MESH_SYNC.md. Transfer does not reserve the
+inventory or stop distributed production. A manual sync, a legacy queue job,
+a pending write or distributed work on the same tile defers receipt. The
+owner checks each file again before publishing through the existing durable
+publication path. Network requests happen outside the owner queue. A peer
+may store levels it does not generate. No existing file is overwritten and
+there is no historical backfill. Run the root test:mesh-sync suite for
+isolated two-peer, restart, integrity, conflict and authorization checks.
+
+## Automatic reconciliation
+
+Reconciliation.js maintains mesh_publications in the same transaction as
+local validation and delivery queue insertion. Two indexed shortcode scans
+combine this ledger with older outbox records. Each pass uses a fixed upper
+bound and persists the cursor and outstanding page per peer and namespace.
+Pending transfers and sources without current validation are skipped.
+
+Internal claim with reconcile=true can return an audit containing a 90-second
+lease and up to 64 metadata records alongside identity and an empty delivery
+list. POST checked takes peer, lease and ordered results or null on failure.
+Before committing queue repairs with the cursor, the sender verifies the
+lease, settings revision, codes, checksums and current validation. It retries
+the same page after a failed request. Busy individual tiles wait for a later
+pass. A normal delivery turn follows each issued check.
+
+POST check examines stable file signatures through the owner queue and yields
+between tiles. Changed files are inspected before counting as present.
+Missing paths and lost receipts go through verified receive again. Matching
+files can regain receipts without being rewritten. A bad transfer in a group
+leaves the other acknowledgements intact.

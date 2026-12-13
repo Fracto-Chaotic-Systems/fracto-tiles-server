@@ -1,0 +1,169 @@
+import { Reconciliation } from "./Reconciliation.js";
+import { ReplicationSettings } from "./ReplicationSettings.js";
+import { randomUUID } from "node:crypto";
+import {
+  MESH_BATCH_BYTES,
+  MESH_BATCH_FILES,
+  mesh_sync_error as fail,
+} from "@fracto/sdk/terrain/SyncProtocol.js";
+
+// Connection-local triggers put the outbox entry in the same commit as the
+// durable validation receipt. Offline peers never participate in that commit.
+export class ReplicationQueue {
+  constructor(store, peers, now = Date.now, defaults) {
+    this.store = store;
+    this.db = store.journal.db;
+    this.ns = store.inventory.namespace;
+    this.now = now;
+    this.peers = new Set(peers);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS mesh_outbox(
+     peer TEXT, ns TEXT, code TEXT, sha TEXT, state TEXT, due INTEGER,
+     attempts INTEGER, lease TEXT, detail TEXT, updated INTEGER,
+     PRIMARY KEY(peer,ns,code));
+     CREATE INDEX IF NOT EXISTS mesh_outbox_due ON mesh_outbox(peer,ns,state,due,code);
+     CREATE INDEX IF NOT EXISTS mesh_outbox_lease ON mesh_outbox(lease) WHERE lease IS NOT NULL;
+     CREATE TEMP TABLE replication_destinations(peer TEXT PRIMARY KEY);`);
+    this.reconciliation = new Reconciliation(this);
+    this.settings = new ReplicationSettings(this, defaults ?? this.peers);
+    this.db.function("replication_now", now);
+    this.db.function("local_mesh_receipt", (code) =>
+      Number(!store.sync_owner && store.replicaCode !== code),
+    );
+    for (const event of ["INSERT", "UPDATE"]) {
+      this.db
+        .exec(`CREATE TEMP TRIGGER replicate_${event} AFTER ${event} ON main.inventory_values
+       WHEN NEW.collection='validations' AND local_mesh_receipt(NEW.key)
+       BEGIN
+       INSERT INTO mesh_publications
+         SELECT peer,json_extract(NEW.value,'$.namespace'),NEW.key,json_extract(NEW.value,'$.sha256')
+         FROM replication_destinations WHERE true
+         ON CONFLICT(peer,ns,code) DO UPDATE SET sha=excluded.sha;
+       INSERT INTO mesh_outbox
+         SELECT peer,json_extract(NEW.value,'$.namespace'),NEW.key,json_extract(NEW.value,'$.sha256'),
+           'pending',replication_now(),0,NULL,NULL,replication_now()
+         FROM replication_destinations WHERE true
+         ON CONFLICT(peer,ns,code) DO UPDATE SET sha=excluded.sha,state='pending',
+           due=excluded.due,attempts=0,lease=NULL,detail=NULL,updated=excluded.updated
+         WHERE mesh_outbox.sha!=excluded.sha OR mesh_outbox.state='superseded';
+       END;`);
+    }
+  }
+  check(peer) {
+    if (!this.peers.has(peer)) throw fail("invalid_mesh_request", 403);
+  }
+  claim(peer) {
+    this.check(peer);
+    const settings = this.settings.get(peer);
+    if (!settings.enabled || settings.direction === "receive")
+      return { records: [] };
+    const now = this.now(),
+      lease = randomUUID(),
+      records = [];
+    const rows = this.db
+      .prepare(
+        `SELECT code,sha FROM mesh_outbox WHERE peer=? AND ns=? AND state='pending'
+      AND due<=? ORDER BY due,code LIMIT ?`,
+      )
+      .all(peer, this.ns, now, settings.batch);
+    if (!rows.length) return { records };
+    const update = this.db.prepare(
+      `UPDATE mesh_outbox SET state=?,lease=?,due=?,attempts=attempts+1,updated=? WHERE peer=? AND ns=? AND code=?`,
+    );
+    let bytes = 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const { code, sha } of rows) {
+        const r = this.store.inventory.get(code);
+        if (!this.store.is_validated(code, sha)) {
+          update.run("superseded", null, 0, now, peer, this.ns, code);
+          continue;
+        }
+        if (bytes + r.compressed_bytes > MESH_BATCH_BYTES) break;
+        bytes += r.compressed_bytes;
+        records.push({
+          short_code: code,
+          status: "ready",
+          bytes: r.compressed_bytes,
+          sha256: sha,
+        });
+        update.run("pending", lease, now + 300000, now, peer, this.ns, code);
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return {
+      lease,
+      records,
+      parallel: settings.parallel,
+      retry: settings.retry,
+    };
+  }
+  owns(peer, lease, record) {
+    this.check(peer);
+    return (
+      typeof lease === "string" &&
+      !!this.db
+        .prepare(
+          "SELECT 1 FROM mesh_outbox WHERE lease=? AND peer=? AND ns=? AND code=? AND sha=? AND due>?",
+        )
+        .get(lease, peer, this.ns, record.short_code, record.sha256, this.now())
+    );
+  }
+  finish({ peer, lease, results }) {
+    this.check(peer);
+    if (
+      typeof lease !== "string" ||
+      !Array.isArray(results) ||
+      results.length > MESH_BATCH_FILES ||
+      results.some(
+        (r) =>
+          !r ||
+          !["stored", "duplicate", "conflict", "retry"].includes(r.status) ||
+          typeof r.code !== "string" ||
+          typeof r.sha256 !== "string",
+      )
+    )
+      throw fail("invalid_mesh_request", 400);
+    const now = this.now(),
+      update = this.db.prepare(`UPDATE mesh_outbox SET state=?,lease=NULL,
+          due=?+CASE WHEN detail='retry' THEN min(3600000, ?*(1 << min(4,attempts-1))) ELSE ? END,
+          detail=?,updated=?
+     WHERE lease=? AND peer=? AND ns=? AND code=? AND sha=? AND due>?`);
+    const accepted = [];
+    const delay = this.settings.get(peer).retry * 1000;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const r of results) {
+        const state =
+          r.status === "retry"
+            ? "pending"
+            : r.status === "conflict"
+              ? "conflict"
+              : "delivered";
+        const changed = update.run(
+          state,
+          now,
+          delay,
+          delay,
+          r.status,
+          now,
+          lease,
+          peer,
+          this.ns,
+          r.code,
+          r.sha256,
+          now,
+        ).changes;
+        if (changed) accepted.push(r);
+      }
+      if (accepted.length) this.settings.record(peer, accepted, now);
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return { count: accepted.length };
+  }
+}

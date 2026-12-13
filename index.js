@@ -113,6 +113,7 @@ const handle_mesh = create_mesh_handler({source_identity: mesh_source_identity, 
 app.post('/internal/mesh-sync/levels', require_internal_service, express.json({limit:'4kb'}), level_handler(mesh_inventory.levelPolicy, terrain_cache.has_active_jobs, production))
 app.use('/internal/mesh-sync', require_internal_service, create_mesh_file_sync_router({
    inventory_store: mesh_inventory,
+   production,
    has_active_jobs: terrain_cache.has_active_jobs,
    read_tile: async code => {
       try { return await FractoTileCache.get_tile(code) }

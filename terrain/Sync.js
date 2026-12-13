@@ -1,4 +1,9 @@
 import express from "express";
+import { MeshReplication } from "./Replication.js";
+import {
+  replication_peers,
+  replication_candidates,
+} from "@fracto/sdk/utils/SyncPeers.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { constants } from "node:fs";
@@ -406,6 +411,38 @@ export function create_mesh_file_sync_router(options) {
   const router = express.Router(),
     sync = new MeshFileSync(options);
   router.use(express.json({ limit: "24mb" }));
+  const peers = options.replicationPeers ?? replication_candidates();
+  if (peers.size) {
+    const replication = new MeshReplication(
+      sync,
+      peers.keys(),
+      options.production,
+      undefined,
+      options.replicationPeers ?? replication_peers(),
+    );
+    const policy = replication.queue.settings;
+    const incoming = (body, write, probe = false) => {
+      policy.checkReceive(body.peer);
+      return replication.receive(body, write, probe);
+    };
+    const actions = {
+      status: ({ peer }) => policy.status(peer),
+      save: (body) => policy.save(body),
+      claim: (body) => replication.claim(body),
+      read: (body) => replication.read(body),
+      finish: (body) => replication.queue.finish(body),
+      checked: (body) => replication.queue.reconciliation.finish(body),
+      check: (body) => incoming(body, false, true),
+      offer: (body) => incoming(body, false),
+      receive: (body) => incoming(body, true),
+    };
+    for (const [name, fn] of Object.entries(actions)) {
+      router.post(
+        "/replication/" + name,
+        safe(async (req, res) => res.json(await fn(req.body ?? {}))),
+      );
+    }
+  }
   router.use("/paged-sessions", paged_mesh_router(sync));
   router.post(
     "/identity",

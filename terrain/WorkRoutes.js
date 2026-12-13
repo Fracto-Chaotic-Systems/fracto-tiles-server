@@ -67,6 +67,15 @@ export function work_routes(production, allowed, env = process.env) {
     next();
   });
   router.post(
+    "/failures",
+    express.json({ limit: "2kb" }),
+    safe((req) => production.failures.change(req.body)),
+  );
+  router.get(
+    "/failures",
+    safe((req) => production.failures.list(req.query)),
+  );
+  router.post(
     "/targets",
     express.json({ limit: "4kb" }),
     safe((req) => production.targets.change(req.body)),

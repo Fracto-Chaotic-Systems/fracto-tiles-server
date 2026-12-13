@@ -1,3 +1,4 @@
+import MeshFailures from "./MeshFailures.js";
 import MeshTargets from "./MeshTargets.js";
 import { randomUUID } from "node:crypto";
 import { compute_mesh } from "./Compute.js";
@@ -47,6 +48,7 @@ export class Production {
  result TEXT,token TEXT,principal TEXT,PRIMARY KEY(job,idx),UNIQUE(job,code));
  CREATE INDEX IF NOT EXISTS production_pending ON production_tiles(job,state,idx);
  CREATE UNIQUE INDEX IF NOT EXISTS production_tokens ON production_tiles(token) WHERE token IS NOT NULL;`);
+    this.failures = new MeshFailures(this);
     for (const [, job] of this.jobs) {
       if (job.status !== "running") continue;
       if (job.cancelling) {
@@ -142,8 +144,15 @@ export class Production {
       tiles.forEach((tile, i) => {
         const allowed =
           !this.store.inventory.has(tile.short_code) ||
+          (header.failure_retry &&
+            this.store.inventory.has_ready(tile.short_code)) ||
           this.recovery.eligible(tile.short_code);
         if (!allowed) {
+          this.failures.record(
+            j,
+            { code: tile.short_code, tile: JSON.stringify(tile), attempts: 0 },
+            "held",
+          );
           j.held++;
           j.processed++;
         }
@@ -188,6 +197,12 @@ export class Production {
     j.status = status;
     this.save(j);
     this.active = null;
+    if (
+      status === "cancelled" ||
+      (status === "failed" && j.processed < j.total)
+    )
+      this.failures.reset();
+    else this.failures.dispatch();
   }
   fail() {
     if (this.active) this.stop("failed");
@@ -221,12 +236,12 @@ export class Production {
     if (l.committing) reject("commit in progress");
     this.retry(l);
   }
-  retry(l) {
+  retry(l, diagnostic = "lease_expired") {
     if (!this.leases.delete(l.token)) return;
     l.job.retries = (l.job.retries || 0) + 1;
     this.save(l.job);
     if (l.row.attempts >= 2 && l.user === "local")
-      this.complete(l, "failed", { reason: "attempts_exhausted" });
+      this.complete(l, "failed", { reason: "attempts_exhausted", diagnostic });
     else
       this.run(
         "UPDATE production_tiles SET state='pending',token=NULL,principal=NULL,result=NULL WHERE job=? AND idx=?",
@@ -246,6 +261,12 @@ export class Production {
         l.user,
         j.id,
         l.row.idx,
+      );
+      this.failures.record(
+        j,
+        { ...l.row, attempts: l.row.attempts + 1 },
+        state,
+        result.diagnostic,
       );
       j.processed++;
       j[state]++;
@@ -393,7 +414,7 @@ export class Production {
         existing &&
         this.recovery.records.get(code)?.source_sha256 !== l.sha
       ) {
-        this.complete(l, "held", {});
+        this.complete(l, "held", { diagnostic: "source_changed" });
         return null;
       }
       return {
@@ -407,7 +428,11 @@ export class Production {
         source_url: "/mesh-work/" + token + "/source",
       };
     } catch (e) {
-      if (this.leases.get(token) === l) this.retry(l);
+      if (this.leases.get(token) === l)
+        this.retry(
+          l,
+          e.message === "source unavailable" ? "source_missing" : "source_read",
+        );
       throw e;
     }
   }
@@ -489,7 +514,7 @@ export class Production {
         l.committing = false;
       } else if (e.code === "MESH_CAPACITY" || this.store.journal.failure)
         this.fail();
-      else this.retry(l);
+      else this.retry(l, "publish_failed");
       throw e;
     }
   }
@@ -548,7 +573,7 @@ export class Production {
           const local = [...this.leases.values()].find(
             (l) => l.job === j && l.user === "local",
           );
-          if (local && !local.committing) this.retry(local);
+          if (local && !local.committing) this.retry(local, "build_failed");
         }
       }
     } finally {

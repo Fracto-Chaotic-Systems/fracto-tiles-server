@@ -15,3 +15,7 @@ Tests import only their owner’s implementation and the `@fracto/sdk` npm expor
 Cross-service integration launches isolated owner fixture executables and uses
 HTTP contracts; it never imports another service. See the SDK testing README
 for fixture authentication, lifecycle and bounded control requests.
+
+The mesh fixture's opt-in `canary` mode provides synthetic terrain, four
+client leases, authenticated work routes, bounded job setup, completion
+and file checksum verification for the two-server replication benchmark.

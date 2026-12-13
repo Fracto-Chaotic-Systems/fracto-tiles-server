@@ -707,3 +707,160 @@ test("level policy limits manual jobs, priorities and automated claims before sc
       /mesh_jobs_active/,
     );
   }));
+
+test("registry survives receipt eviction and restart, then resolves through normal publication", () =>
+  fixture(async (p, file, open, time) => {
+    p.sync.read_tile = async () => null;
+    const job = p.enqueue(plan("01"));
+    for (const user of ["a", "b"])
+      await assert.rejects(p.claim(user), /source unavailable/);
+    assert.equal(p.failures.list().total, 0);
+    time(1200);
+    await p.tick();
+    await p.tick();
+    const [row] = p.failures.list().rows;
+    assert.equal(row.job, job.id);
+    assert.equal(row.attempts, 3);
+    assert.equal(row.diagnostic, "source_missing");
+    assert.equal(row.first_at, 1200);
+    for (let i = 0; i < 50; i++) {
+      time(1300 + i);
+      await p.cancel(p.enqueue(plan("02")).id);
+    }
+    assert.equal(p.get(job.id), null);
+    p = await open();
+    assert.equal(p.failures.list().total, 1);
+    p.failures.change({ ...row, action: "dismiss" });
+    assert.equal(p.failures.list().total, 0);
+    assert.equal(p.failures.list({ status: "dismissed" }).total, 1);
+    p.failures.change({ ...row, action: "reopen" });
+    assert.throws(
+      () => p.failures.change({ ...row, job: "stale", action: "retry" }),
+      /changed/,
+    );
+    p.failures.change({ ...row, action: "retry" });
+    assert.equal(p.failures.list().queued, 1);
+    time(3000);
+    await p.tick();
+    await p.tick();
+    assert.equal(p.failures.list().total, 0);
+    assert.equal(p.failures.list({ status: "resolved" }).rows[0].code, "01");
+    assert.equal(p.store.inventory.get("01").status, "ready");
+  }));
+test("retry all respects assignments, excludes legacy holds, and does not recycle failing rows", () =>
+  fixture(async (p, file, open, time) => {
+    p.enqueue(plan("00", "01", "02"));
+    p.sync.read_tile = async () => null;
+    time(2000);
+    for (let i = 0; i < 7; i++) await p.tick();
+    assert.equal(p.failures.list().total, 3);
+    const held = p.failures.list().rows.find((r) => r.code === "00");
+    assert.equal(held.retryable, false);
+    assert.throws(
+      () => p.failures.change({ ...held, action: "retry" }),
+      /Legacy/,
+    );
+    p.store.levelPolicy = {
+      levels: [3],
+      permits: (l) => l === 3,
+      require: () => {
+        throw Error("unassigned");
+      },
+    };
+    assert.equal(p.failures.change({ action: "retry-all" }).count, 0);
+    assert.throws(
+      () =>
+        p.failures.change({ ...p.failures.list().rows[1], action: "retry" }),
+      /unassigned/,
+    );
+    p.store.levelPolicy = null;
+    assert.equal(p.failures.change({ action: "retry-all" }).count, 2);
+    assert.equal(p.failures.change({ action: "retry-all" }).count, 0);
+    time(4000);
+    for (let i = 0; i < 7; i++) await p.tick();
+    assert.equal(p.busy(), false);
+    assert.equal(p.failures.list().rows[0].attempts, 6);
+    assert.equal(p.failures.list().rows[0].last_at, 4000);
+  }));
+test("failure endpoints use mesh operator authorization and validate requests", () =>
+  fixture(async (p) => {
+    p.enqueue(plan("00"));
+    const app = express();
+    app.use((req, res, next) => {
+      res.locals.enabledUser = { id: req.get("user") };
+      next();
+    });
+    app.use("/mesh-work", work_routes(p, new Set(["1"])));
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const url =
+        "http://127.0.0.1:" + server.address().port + "/mesh-work/failures";
+      const headers = { user: "1", "Content-Type": "application/json" };
+      assert.equal((await fetch(url)).status, 403);
+      assert.equal((await fetch(url, { method: "POST" })).status, 403);
+      assert.equal((await fetch(url + "?status=bad", { headers })).status, 400);
+      const { rows } = await (await fetch(url, { headers })).json();
+      assert.equal(rows[0].reason, "legacy_review");
+      const post = (body) =>
+        fetch(url, { headers, method: "POST", body: JSON.stringify(body) });
+      assert.equal((await post({ action: "unknown" })).status, 400);
+      assert.equal((await post({ ...rows[0], action: "dismiss" })).status, 200);
+      assert.equal((await post({ ...rows[0], action: "dismiss" })).status, 409);
+    } finally {
+      server.close();
+    }
+  }));
+
+test("migration imports retained failures only once and keeps dismissals", () =>
+  fixture(async (p, file, open, time) => {
+    time(500);
+    p.enqueue(plan("00", "01"));
+    p.sync.read_tile = async () => null;
+    time(2000);
+    for (let i = 0; i < 4; i++) await p.tick();
+    p.run("DELETE FROM mesh_failures");
+    p.run("DELETE FROM mesh_failure_import");
+    p = await open();
+    const { rows, total, retryableCount } = p.failures.list();
+    assert.equal(total, 2);
+    assert.equal(retryableCount, 1);
+    assert.ok(
+      rows.every((r) => r.first_at === 500 && r.diagnostic === "historical"),
+    );
+    p.failures.change({ ...rows[0], action: "dismiss" });
+    p = await open();
+    assert.equal(p.failures.list({ status: "dismissed" }).total, 1);
+    assert.equal(p.failures.list().total, 1);
+  }));
+test("bulk selection waits for current work, paginates and advances by level in bounded batches", () =>
+  fixture(async (p, file, open, time) => {
+    for (let n = 0; n < 66; n++) {
+      const code = n.toString(4).padStart(n === 65 ? 5 : 4, "0");
+      p.failures.record(
+        { id: "history", level: code.length },
+        { code, tile: JSON.stringify(plan(code).tiles[0]), attempts: 3 },
+        "failed",
+        "source_missing",
+      );
+    }
+    assert.equal(p.failures.list().rows.length, 25);
+    assert.equal(p.failures.list({ page: "2" }).rows.length, 16);
+    const current = p.enqueue(plan("00"));
+    assert.equal(p.failures.change({ action: "retry-all" }).count, 66);
+    assert.equal(p.active.id, current.id);
+    await p.tick();
+    assert.equal(p.active.total, 64);
+    assert.equal(p.active.level, 4);
+    time(2000);
+    p.sync.read_tile = async () => null;
+    for (let i = 0; i < 64 * 3 + 1; i++) await p.tick();
+    assert.equal(p.active.total, 1);
+    assert.equal(p.active.level, 4);
+    time(4000);
+    for (let i = 0; i < 4; i++) await p.tick();
+    assert.equal(p.active.level, 5);
+    await p.cancel(p.active.id);
+    assert.equal(p.failures.list().queued, 0);
+    assert.equal(p.failures.list().retryableCount, 66);
+  }));
