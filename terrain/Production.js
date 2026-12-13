@@ -174,6 +174,8 @@ export class Production {
     clearInterval(this.timer);
     this.leases.clear();
     const j = this.active;
+    if (j.target_id && ["failed", "cancelled"].includes(status))
+      this.targets.reset();
     if (
       j.target_id &&
       ["failed", "cancelled"].includes(status) &&
@@ -257,6 +259,7 @@ export class Production {
       this.db.exec("ROLLBACK");
       throw e;
     }
+    if (j.target_id && this.targets.run) this.targets.run.processed++;
     this.leases.delete(l.token);
   }
 
@@ -323,7 +326,7 @@ export class Production {
     )
       return null;
     if (automate && this.browserPrefix && !this.active) return null;
-    if (automate && !this.active) this.targets.discover();
+    if (automate && !this.active) await this.targets.discover();
     const j = this.active;
     if (!j || j.paused || j.cancelling || this.leases.size >= 8) return null;
     this.store.levelPolicy?.require(j.level);

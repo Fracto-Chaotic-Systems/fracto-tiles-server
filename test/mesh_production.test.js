@@ -435,6 +435,78 @@ function indexed(...codes) {
       }),
   });
 }
+test("a shared automation run keeps its total and progress across the 64 tile boundary", () =>
+  fixture(async (p) => {
+    const codes = Array.from({ length: 70 }, (_, i) =>
+      i.toString(4).padStart(4, "0"),
+    );
+    p.targets.getLevel = indexed("00", ...codes);
+    const claim = () => p.claim("browser", true);
+    let task = await claim();
+    assert.equal(p.active.total, 64);
+    assert.deepEqual(p.overview().queue.run, {
+      total: 70,
+      processed: 0,
+      levels: [4],
+      finished: false,
+    });
+    for (let i = 0; i < 64; i++) {
+      if (i) task = await claim();
+      p.complete(p.check(task.token, "browser"), "reused", {});
+    }
+    p.stop("completed");
+    assert.equal(p.overview().queue.run.processed, 64);
+    await claim();
+    assert.equal(p.active.total, 6);
+    assert.deepEqual(p.overview().queue.run, {
+      total: 70,
+      processed: 64,
+      levels: [4],
+      finished: false,
+    });
+    p.targets.change({ action: "pause", revision: 0 });
+    p.targets.change({ action: "resume", revision: 1 });
+    assert.equal(p.overview().queue.run.total, 70);
+  }));
+test("run totals count overlapping priorities once, exclude legacy holds and reset on edits", () =>
+  fixture(async (p) => {
+    p.targets.getLevel = indexed("00", "01", "010");
+    const add = { action: "add", priority: "last", first: 2, last: 3 };
+    for (const [revision, scope] of [4, 5].entries()) {
+      p.targets.change({
+        ...add,
+        revision,
+        region: { focal_point: { x: 0, y: 0 }, scope, aspect_ratio: 1 },
+      });
+    }
+    await p.claim("browser", true);
+    assert.deepEqual(p.overview().queue.run, {
+      total: 2,
+      processed: 0,
+      levels: [2, 3],
+      finished: false,
+    });
+    p.targets.change({
+      revision: 2,
+      action: "remove",
+      id: p.targets.view().targets[0].id,
+    });
+    assert.equal(p.overview().queue.run, null);
+  }));
+test("concurrent automation claims share one count and discard it on reassignment", () =>
+  fixture(async (p) => {
+    const data = indexed(
+      ...Array.from({ length: 2050 }, (_, i) => i.toString(4).padStart(6, "0")),
+    )(6);
+    p.targets.getLevel = (level) => (level === 6 ? data : null);
+    const pending = p.claim("first", true);
+    assert.equal(p.targets.view().counting, true);
+    assert.equal(await p.claim("second", true), null);
+    p.targets.reset();
+    assert.equal(await pending, null);
+    assert.equal(p.targets.view().run, null);
+    assert.equal(p.targets.view().counting, false);
+  }));
 test("automation discovers new work, skips unresolved legacy codes and honors cancellation", () =>
   fixture(async (p) => {
     p.targets.getLevel = indexed("00", "01", "02", "010");

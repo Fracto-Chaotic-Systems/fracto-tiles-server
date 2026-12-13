@@ -24,6 +24,8 @@ export default class MeshTargets {
   view() {
     return {
       ...this.config,
+      counting: Boolean(this.counter),
+      run: this.run ? { ...this.run } : null,
       scanning: this.scanning ?? null,
       waiting: this.retryAt > this.p.now(),
     };
@@ -86,13 +88,86 @@ export default class MeshTargets {
     const config = { paused, targets, revision: revision + 1 };
     this.state.set(this.p.ns, config);
     this.config = config;
-    this.reset();
+    if (action !== "pause" && action !== "resume") this.reset();
     return this.view();
   }
   reset() {
+    this.counter = null;
+    this.run = null;
+    this.levels = null;
     this.cursor = null;
     this.retryAt = 0;
     this.scanning = null;
+  }
+  // Count the union of the configured regions once per pass, not on every
+  // browser poll. Only one indexed column needs overlap tracking at a time.
+  *count() {
+    const levels = new Map();
+    const run = { total: 0, processed: 0, levels: [], finished: false };
+    for (let level = 2; level <= 34; level++) {
+      const targets = this.config.targets.filter(
+        (t) => t.first <= level && level <= t.last,
+      );
+      const policy = this.p.store.levelPolicy;
+      if (!targets.length || (policy && !policy.permits(level))) continue;
+      const data = this.getLevel(level);
+      if (!data?.columns?.length) continue;
+      const regions = targets.some((t) => !t.region)
+        ? [transform_region(level, whole)]
+        : targets.map((t) => t.region);
+      const before = run.total;
+      for (const column of data.columns) {
+        const seen = regions.length > 1 ? new Set() : null;
+        for (const region of regions) {
+          // Returning false skips constructing render bounds for the count.
+          yield* transform_candidates(
+            level,
+            { columns: [column] },
+            region,
+            (code) => {
+              if (!seen?.has(code) && this.p.recovery.eligible(code)) {
+                seen?.add(code);
+                run.total++;
+              }
+              return false;
+            },
+          );
+        }
+      }
+      if (run.total > before) {
+        levels.set(level, data);
+        run.levels.push(level);
+      }
+    }
+    this.levels = levels;
+    this.run = run;
+  }
+  async prepare() {
+    const counter = (this.counter ??= this.count());
+    this.preparing = true;
+    const deadline = performance.now() + 1000;
+    try {
+      let n = 0;
+      while (!counter.next().done) {
+        if (++n % 2048 === 0) {
+          await new Promise((resolve) => setImmediate(resolve));
+          // A large index can take longer than a browser request. Leave the
+          // cursor for the next automation claim and keep other requests responsive.
+          if (
+            this.counter !== counter ||
+            this.config.paused ||
+            performance.now() >= deadline
+          )
+            return;
+        }
+      }
+      this.counter = null;
+    } catch (error) {
+      if (this.counter === counter) this.counter = null;
+      throw error;
+    } finally {
+      this.preparing = false;
+    }
   }
   *scan() {
     for (const target of this.config.targets) {
@@ -102,7 +177,7 @@ export default class MeshTargets {
           !this.p.store.levelPolicy.permits(level)
         )
           continue;
-        const data = this.getLevel(level);
+        const data = this.levels.get(level);
         if (!data?.columns?.length) continue;
         const region = target.region ?? transform_region(level, whole);
         this.scanning = { id: target.id, level };
@@ -141,28 +216,36 @@ export default class MeshTargets {
       missing_tiles: [],
     };
   }
-  discover() {
+  async discover() {
     const p = this.p;
-    if (
+    const blocked = () =>
       this.config.paused ||
+      this.preparing ||
       !this.getLevel ||
       this.retryAt > p.now() ||
       p.active ||
       p.store.sync_owner ||
       p.store.journal.pending.size ||
-      p.sync.has_active_jobs()
-    )
-      return;
+      p.sync.has_active_jobs();
+    if (blocked()) return;
+    if (!this.levels) {
+      await this.prepare();
+      if (!this.levels || blocked()) return;
+    }
     this.cursor ??= this.scan();
     for (let n = 0; n < 2048; n++) {
       const { done, value } = this.cursor.next();
       if (done) {
-        this.reset();
+        this.run.finished = true;
+        this.levels = null;
+        this.cursor = null;
+        this.scanning = null;
         this.retryAt = p.now() + 60000;
         return;
       }
       if (value) {
-        p.enqueue(value);
+        const job = p.enqueue(value);
+        this.run.processed += job.processed;
         return;
       }
     }
