@@ -1,5 +1,35 @@
 import express from "express";
 import { MAX_MESH_BYTES } from "./Sync.js";
+import { cors_origin } from "@fracto/sdk/utils/Cors.js";
+
+// Lab IDs distinguish concurrent leases. They are not login credentials.
+export function mesh_principal(req, user, allowed, env = process.env) {
+  if (user?.id != null)
+    return allowed.has(String(user.id)) ? "user:" + user.id : null;
+  if (
+    env.FRACTO_MESH_LAB_BYPASS !== "true" ||
+    env.FRACTO_ADMIN_SYNC_LAB_BYPASS !== "true" ||
+    env.FRACTO_AUTH_MODE !== "none" ||
+    env.FRACTO_AUTH_REQUIRED !== "false"
+  )
+    return null;
+  const expected = cors_origin(env.FRACTO_UI_ORIGIN);
+  let origin = req.headers.origin;
+  if (!origin && req.method === "GET" && req.headers.referer) {
+    try {
+      origin = new URL(req.headers.referer).origin;
+    } catch {
+      return null;
+    }
+  }
+  if (!expected || origin !== expected) return null;
+  const client = req.get("X-Fracto-Mesh-Client");
+  return /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
+    client,
+  )
+    ? "lab:" + client
+    : null;
+}
 
 const safe = (fn) => async (req, res) => {
   try {
@@ -28,12 +58,12 @@ export function recovery_routes(production) {
   return router;
 }
 
-export function work_routes(production, allowed) {
+export function work_routes(production, allowed, env = process.env) {
   const router = express.Router();
   router.use((req, res, next) => {
-    const id = res.locals.enabledUser?.id;
-    if (id == null || !allowed.has(String(id))) return res.sendStatus(403);
-    res.locals.meshPrincipal = "user:" + id;
+    const principal = mesh_principal(req, res.locals.enabledUser, allowed, env);
+    if (!principal) return res.sendStatus(403);
+    res.locals.meshPrincipal = principal;
     next();
   });
   router.post(

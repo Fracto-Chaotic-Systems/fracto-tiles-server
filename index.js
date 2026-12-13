@@ -1,7 +1,7 @@
 import {LevelPolicy, level_handler} from "./terrain/LevelPolicy.js";
 import { Production } from "./terrain/Production.js";
 import { MeshFileSync } from "./terrain/Sync.js";
-import { work_routes, recovery_routes } from "./terrain/WorkRoutes.js";
+import { work_routes, recovery_routes, mesh_principal } from "./terrain/WorkRoutes.js";
 import express from 'express'
 import {create_service_cors} from '@fracto/sdk/utils/Cors.js'
 import chalk from 'chalk'
@@ -63,6 +63,9 @@ if (cache_metadata.created_at) {
 
 const app = express()
 const service_cors = create_service_cors()
+const mesh_cors = create_service_cors({
+   allow_headers: ["Content-Type", "X-Requested-With", "X-Fracto-Service-Token", "X-Fracto-Mesh-Client"],
+})
 await initialize_mesh_storage()
 const mesh_source_identity = {
    source_generation: process.env.FRACTO_TILE_SOURCE_GENERATION || 'remote-default',
@@ -130,7 +133,8 @@ app.use((req, res, next) => {
          record_runtime_metric('canvas_buffer_request', duration_ms, res.statusCode)
       }
    })
-   service_cors(req, res, next)
+   const cors = req.path === '/mesh-production' || req.path.startsWith('/mesh-work/') ? mesh_cors : service_cors
+   cors(req, res, next)
 })
 
 app.listen(FRACTO_TILES_PORT, () => {
@@ -143,12 +147,12 @@ app.listen(FRACTO_TILES_PORT, () => {
 app.get('/', handle_main_status)
 app.use((req, res, next) => req.path === '/' ? next() : require_enabled_user_if_configured(req, res, next))
 const mesh_operators = new Set((process.env.FRACTO_MESH_OPERATOR_IDS || '').split(',').map(id => id.trim()).filter(Boolean))
-app.get('/mesh-production', (_req,res) => {
+app.get('/mesh-production', (req,res) => {
    const {ready, stale, invalid} = mesh_inventory.inventory.summary()
-   const id = res.locals.enabledUser?.id
+   const principal = mesh_principal(req, res.locals.enabledUser, mesh_operators)
    res.set('Cache-Control', 'no-store').json({
       enabled: Boolean(production),
-      allowed: Boolean(production?.browserLimit && id != null && mesh_operators.has(String(id))),
+      allowed: Boolean(production?.browserLimit && principal),
       assigned_levels: mesh_inventory.levelPolicy.levels,
       assignment_pending: mesh_inventory.levelPolicy.state.pending,
       ready, stale, invalid, ...production?.overview(),

@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import express from "express";
 import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import { build_browser_mesh } from "@fracto/sdk/terrain/BrowserMesh.js";
 import FractoUtil from "@fracto/sdk/FractoUtil.js";
@@ -131,6 +132,88 @@ test("lease expiry, restart, cancellation, stale token fencing and local fallbac
     await p.cancel(j.id);
     assert.throws(() => p.check(task.token, "a"), /inactive/);
     assert.equal(p.get(j.id).status, "cancelled");
+  }));
+test("isolated lab admits four independent tabs at the assigned level only", () =>
+  fixture(async (p) => {
+    const origin = "http://localhost:3106";
+    const env = {
+      FRACTO_UI_ORIGIN: origin,
+      FRACTO_MESH_LAB_BYPASS: "true",
+      FRACTO_ADMIN_SYNC_LAB_BYPASS: "true",
+      FRACTO_AUTH_MODE: "none",
+      FRACTO_AUTH_REQUIRED: "false",
+    };
+    p.browserLimit = 4;
+    const policy = (p.store.levelPolicy = new LevelPolicy(p.store));
+    for (const action of ["prepare", "commit"])
+      policy.apply(
+        {
+          id: policy.id,
+          revision: policy.state.revision,
+          partner: "peer",
+          action,
+          levels: [3],
+          other: [2],
+        },
+        () => p.busy(),
+      );
+    p.targets.getLevel = indexed("01", "010", "011", "012", "013", "020");
+    const app = express();
+    app.use("/mesh-work", work_routes(p, new Set(), env));
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const clients = Array.from({ length: 5 }, () => randomUUID());
+    const request = (client, endpoint = "automate", from = origin) =>
+      fetch(
+        "http://127.0.0.1:" + server.address().port + "/mesh-work/" + endpoint,
+        {
+          method: endpoint.endsWith("/source") ? "GET" : "POST",
+          headers: { origin: from, "X-Fracto-Mesh-Client": client },
+        },
+      );
+    try {
+      for (const [key, value] of [
+        ["FRACTO_MESH_LAB_BYPASS", "false"],
+        ["FRACTO_ADMIN_SYNC_LAB_BYPASS", "false"],
+        ["FRACTO_AUTH_MODE", "oidc"],
+        ["FRACTO_AUTH_REQUIRED", "true"],
+      ]) {
+        const original = env[key];
+        env[key] = value;
+        assert.equal((await request(clients[0])).status, 403);
+        env[key] = original;
+      }
+      assert.equal((await request("local")).status, 403);
+      assert.equal(
+        (await request(clients[0], "automate", "https://other.example")).status,
+        403,
+      );
+      assert.equal(p.active, undefined);
+      const first = await (await request(clients[0])).json();
+      assert.equal((await request(clients[0])).status, 429);
+      const others = await Promise.all(
+        clients.slice(1, 4).map(async (id) => (await request(id)).json()),
+      );
+      const codes = [first, ...others].map((t) => t.metadata.short_code);
+      assert.equal(new Set(codes).size, 4);
+      assert.ok(codes.every((code) => code.length === 3));
+      assert.equal((await request(clients[4])).status, 204);
+      assert.equal(
+        (await request(clients[1], first.token + "/source")).status,
+        409,
+      );
+      assert.equal(
+        (await request(clients[0], first.token + "/source")).status,
+        200,
+      );
+      assert.equal(
+        (await request(clients[0], first.token + "/release")).status,
+        204,
+      );
+      assert.equal((await request(clients[4])).status, 200);
+    } finally {
+      server.close();
+    }
   }));
 test("authenticated HTTP work loop, exact validation and idempotent durable receipt", () =>
   fixture(async (p) => {
