@@ -309,3 +309,8 @@ between tiles. Changed files are inspected before counting as present.
 Missing paths and lost receipts go through verified receive again. Matching
 files can regain receipts without being rewritten. A bad transfer in a group
 leaves the other acknowledgements intact.
+
+LevelPolicy permits local release only for an idle, committed assignment with
+an empty level list and matching partner, inventory ID and revision. A released
+inventory remains paused until a new level division is committed. Mesh files,
+validation receipts and unrelated inventory settings remain intact.

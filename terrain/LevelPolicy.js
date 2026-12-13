@@ -50,7 +50,13 @@ export class LevelPolicy {
     if (!body || body.id !== this.id || body.revision !== current.revision)
       conflict();
     let next;
-    if (body.action === "prepare") {
+    if (body.action === "release") {
+      if (!current.partner || current.partner !== body.partner ||
+          current.pending || current.levels?.length !== 0)
+        conflict("mesh_assignment_changed");
+      // An unpaired host must remain paused until a new division commits.
+      next = { partner: null, levels: [], pending: false };
+    } else if (body.action === "prepare") {
       if (
         typeof body.partner !== "string" ||
         !body.partner ||
