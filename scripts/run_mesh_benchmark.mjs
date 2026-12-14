@@ -1,3 +1,4 @@
+import { diagnostic_path } from "@fracto/sdk/utils/DiagnosticLogs.js";
 // Run from the repository root with a copied shortcode fixture, never a live store.
 import { fileURLToPath } from "node:url";
 import fs from "node:fs/promises";
@@ -51,8 +52,10 @@ const plan = {
     bounds: FractoUtil.bounds_from_short_code(short_code),
   })),
 };
+await fs.mkdir(path.resolve("tmp"), { recursive: true });
 const out = await fs.mkdtemp(path.resolve("tmp/mesh-perf-"));
-console.log("Report directory", out);
+const report_path = diagnostic_path("mesh", path.join("logs", "mesh", path.basename(out), "results.json"));
+console.log("Report directory", path.dirname(report_path));
 const app = express();
 const report = { codes: tiles, reference, node: process.version, results: [] };
 const canary = process.argv.includes("--canary");
@@ -74,7 +77,7 @@ let current,
   chrome,
   closed = false;
 const save = () =>
-  fs.writeFile(path.join(out, "results.json"), JSON.stringify(report, null, 2));
+  fs.writeFile(report_path, JSON.stringify(report, null, 2));
 function finish(success) {
   if (closed) return;
   closed = true;
