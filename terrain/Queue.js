@@ -83,6 +83,7 @@ export function create_mesh_job_queue({
       return finish(null, { status: "cancelled" });
     };
     try {
+      const policyRevision = inventory_store?.levelPolicy?.state.revision;
       worker = create_worker({
         plan: {
           ...job.plan,
@@ -103,7 +104,16 @@ export function create_mesh_job_queue({
           const request = message.inventory_request;
           const operation =
             request.action === "begin"
-              ? () => inventory_store.begin(request.short_code)
+              ? () => {
+                  inventory_store?.levelPolicy?.require(job.plan.level);
+                  if (
+                    inventory_store?.levelPolicy &&
+                    inventory_store.levelPolicy.state.revision !==
+                      policyRevision
+                  )
+                    throw new Error("Mesh policy changed");
+                  return inventory_store.begin(request.short_code);
+                }
               : request.action === "observe"
                 ? () =>
                     inventory_store.observe(request.short_code, {
@@ -164,6 +174,7 @@ export function create_mesh_job_queue({
       return active || queue.length > 0;
     },
     enqueue(plan) {
+      inventory_store?.levelPolicy?.require(plan.level);
       if (inventory_store?.sync_owner)
         throw Object.assign(new Error("Mesh synchronization is in progress"), {
           status: 409,

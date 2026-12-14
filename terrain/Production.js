@@ -49,6 +49,14 @@ export class Production {
  CREATE INDEX IF NOT EXISTS production_pending ON production_tiles(job,state,idx);
  CREATE UNIQUE INDEX IF NOT EXISTS production_tokens ON production_tiles(token) WHERE token IS NOT NULL;`);
     this.failures = new MeshFailures(this);
+    this.resumePolicy();
+  }
+  resumePolicy() {
+    if (
+      this.active ||
+      (this.store.levelPolicy && !this.store.levelPolicy.ready)
+    )
+      return;
     for (const [, job] of this.jobs) {
       if (job.status !== "running") continue;
       if (job.cancelling) {
@@ -215,6 +223,11 @@ export class Production {
         if (this.active?.id === id) this.stop("cancelled");
       });
     }
+    if (!this.active && this.jobs.get(id)?.status === "running") {
+      const job = this.jobs.get(id);
+      job.status = "cancelled";
+      this.save(job);
+    }
     return this.get(id);
   }
   check(token, user) {
@@ -227,6 +240,12 @@ export class Production {
       this.active !== l.job ||
       l.job.cancelling ||
       this.store.inventory.namespace !== this.ns
+    )
+      reject("inactive attempt");
+    this.store.levelPolicy?.require(l.job.level);
+    if (
+      this.store.levelPolicy &&
+      l.policy_revision !== this.store.levelPolicy.state.revision
     )
       reject("inactive attempt");
     return l;
@@ -377,6 +396,7 @@ export class Production {
     const l = {
       token,
       user,
+      policy_revision: this.store.levelPolicy?.state.revision,
       job: j,
       row,
       metadata,

@@ -19,3 +19,5 @@ for fixture authentication, lifecycle and bounded control requests.
 The mesh fixture's opt-in `canary` mode provides synthetic terrain, four
 client leases, authenticated work routes, bounded job setup, completion
 and file checksum verification for the two-server replication benchmark.
+
+`mesh_level_policy.test.js` reopens disk-backed SQLite settings and reservations to verify migration backups, stable identity, startup holds, all-member grants, abort tombstones and delayed-message sequence fencing.

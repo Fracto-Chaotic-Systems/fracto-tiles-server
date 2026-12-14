@@ -110,7 +110,7 @@ if (production) app.post('/internal/mesh-production/drain',require_internal_serv
 })
 const terrain_cache = create_terrain_cache_handlers({production, source_identity: mesh_source_identity, inventory_store: mesh_inventory})
 const handle_mesh = create_mesh_handler({source_identity: mesh_source_identity, inventory_store: mesh_inventory})
-app.post('/internal/mesh-sync/levels', require_internal_service, express.json({limit:'4kb'}), level_handler(mesh_inventory.levelPolicy, terrain_cache.has_active_jobs, production))
+app.post('/internal/mesh-sync/levels', require_internal_service, express.json({limit:'64kb'}), level_handler(mesh_inventory.levelPolicy, terrain_cache.has_active_jobs, production))
 app.use('/internal/mesh-sync', require_internal_service, create_mesh_file_sync_router({
    inventory_store: mesh_inventory,
    production,
@@ -155,7 +155,7 @@ app.get('/mesh-production', (req,res) => {
       enabled: Boolean(production),
       allowed: Boolean(production?.browserLimit && principal),
       assigned_levels: mesh_inventory.levelPolicy.levels,
-      assignment_pending: mesh_inventory.levelPolicy.state.pending,
+      assignment_pending: Boolean(mesh_inventory.levelPolicy.state.operation_id || mesh_inventory.levelPolicy.hold),
       ready, stale, invalid, ...production?.overview(),
    })
 })

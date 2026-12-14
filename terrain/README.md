@@ -310,7 +310,24 @@ Missing paths and lost receipts go through verified receive again. Matching
 files can regain receipts without being rewritten. A bad transfer in a group
 leaves the other acknowledgements intact.
 
-LevelPolicy permits local release only for an idle, committed assignment with
-an empty level list and matching partner, inventory ID and revision. A released
-inventory remains paused until a new level division is committed. Mesh files,
-validation receipts and unrelated inventory settings remain intact.
+## Server-owned mesh levels
+
+`LevelPolicy.js` owns versioned local levels, stable installation identity,
+operation decisions and durable exclusive participant claims in SQLite. Startup
+holds generation until admin peer reconciliation activates the policy. New
+installations, unrestricted legacy state and interrupted partner divisions start
+paused; committed legacy lists are held candidates until all-member approval.
+The old `division` record remains unchanged as the migration backup.
+
+Peer reservations never edit this server's own levels. Settings use a local
+revision and a durable generation barrier, with all-member grants required for
+additions. Claims and decisions survive restart, do not expire, and use sequence
+fencing against delayed release messages. Production defers persisted job recovery
+until activation and fences worker claims/uploads/publication by policy revision.
+The legacy worker queue checks policy again before beginning a file write.
+
+A pause/removal remains local when peers are unavailable, with release notices
+retried later. Existing mesh files, validation receipts, target queues and replica
+reception are preserved. See the admin service's `MESH_LEVELS.md` for browser,
+peer/internal contracts, deployment order and recovery. Run the root
+`test:mesh-levels` suite for three-node races and disk-backed restart checks.

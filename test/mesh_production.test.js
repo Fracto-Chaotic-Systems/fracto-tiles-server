@@ -15,6 +15,30 @@ import { Production } from "../terrain/Production.js";
 import { work_routes } from "../terrain/WorkRoutes.js";
 import { lifecycle_fixture, source } from "./mesh_lifecycle_helpers.js";
 
+function assign(policy, levels) {
+  const apply = (body) => policy.apply(body);
+  apply({
+    action: "configure",
+    members: [policy.id],
+    membership_revision: "test",
+    peer_revision: "test",
+    group_id: "default",
+  });
+  const {
+    operation: { operation },
+  } = apply({
+    action: "begin",
+    request_id: randomUUID(),
+    levels,
+    expected_revision: policy.state.revision,
+    membership_revision: "test",
+  });
+  apply({ action: "reserve", operation });
+  apply({ action: "grant", id: operation.id, member: policy.id });
+  apply({ action: "commit", id: operation.id });
+  apply({ action: "decision", operation, phase: "committed" });
+  apply({ action: "activate" });
+}
 const plan = (...codes) => ({
   kind: "region",
   region: {},
@@ -145,18 +169,7 @@ test("isolated lab admits four independent tabs at the assigned level only", () 
     };
     p.browserLimit = 4;
     const policy = (p.store.levelPolicy = new LevelPolicy(p.store));
-    for (const action of ["prepare", "commit"])
-      policy.apply(
-        {
-          id: policy.id,
-          revision: policy.state.revision,
-          partner: "peer",
-          action,
-          levels: [3],
-          other: [2],
-        },
-        () => p.busy(),
-      );
+    assign(policy, [3]);
     p.targets.getLevel = indexed("01", "010", "011", "012", "013", "020");
     const app = express();
     app.use("/mesh-work", work_routes(p, new Set(), env));
@@ -654,18 +667,7 @@ test("a validated ready read bypasses unrelated writes, changed files still trig
 test("level policy limits manual jobs, priorities and automated claims before scanning", () =>
   fixture(async (p) => {
     const policy = (p.store.levelPolicy = new LevelPolicy(p.store));
-    const apply = (body) =>
-      policy.apply(
-        {
-          id: policy.id,
-          revision: policy.state.revision,
-          partner: "peer",
-          ...body,
-        },
-        () => p.busy(),
-      );
-    apply({ action: "prepare", levels: [3], other: [2] });
-    apply({ action: "commit" });
+    assign(policy, [3]);
     assert.throws(() => p.enqueue(plan("01")), /mesh_level_not_assigned/);
     assert.throws(
       () =>
@@ -703,7 +705,17 @@ test("level policy limits manual jobs, priorities and automated claims before sc
     assert.equal((await p.claim("auto", true)).metadata.short_code, "010");
     assert.deepEqual(scanned, [3]);
     assert.throws(
-      () => apply({ action: "prepare", levels: [2], other: [3] }),
+      () =>
+        policy.apply(
+          {
+            action: "begin",
+            request_id: randomUUID(),
+            levels: [2],
+            expected_revision: policy.state.revision,
+            membership_revision: "test",
+          },
+          () => p.busy(),
+        ),
       /mesh_jobs_active/,
     );
   }));
@@ -863,4 +875,22 @@ test("bulk selection waits for current work, paginates and advances by level in 
     await p.cancel(p.active.id);
     assert.equal(p.failures.list().queued, 0);
     assert.equal(p.failures.list().retryableCount, 66);
+  }));
+
+test("persisted production waits for policy activation before resuming", () =>
+  fixture(async (p) => {
+    const policy = (p.store.levelPolicy = new LevelPolicy(p.store));
+    assign(policy, [2]);
+    const job = p.enqueue(plan("01"));
+    clearInterval(p.timer);
+    p.store.levelPolicy = new LevelPolicy(p.store);
+    const restarted = new Production(p.sync);
+    restarted.start = () => {};
+    assert.equal(restarted.active, undefined);
+    assert.equal(restarted.get(job.id).status, "running");
+    assert.equal(await restarted.claim("browser"), null);
+    p.store.levelPolicy.apply({ action: "activate" });
+    restarted.resumePolicy();
+    assert.equal(restarted.active.id, job.id);
+    await restarted.cancel(job.id);
   }));
