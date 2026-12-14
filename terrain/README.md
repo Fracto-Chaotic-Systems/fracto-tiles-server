@@ -331,3 +331,5 @@ retried later. Existing mesh files, validation receipts, target queues and repli
 reception are preserved. See the admin service's `MESH_LEVELS.md` for browser,
 peer/internal contracts, deployment order and recovery. Run the root
 `test:mesh-levels` suite for three-node races and disk-backed restart checks.
+
+`Membership.js` owns private enrollment and group transition records in the same SQLite owner. All-member prepare barriers fence production and level edits, commit atomically installs private connections and the new group identity, and completion requires every commit acknowledgement. Configured level lists are unchanged. Read-only summaries redact all peer/temporary secrets. Startup validates persisted UI-managed membership before resuming jobs.

@@ -1,3 +1,4 @@
+import { MeshMembership } from "./Membership.js";
 import { randomUUID } from "node:crypto";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 import {
@@ -55,7 +56,9 @@ export class LevelPolicy {
       this.db.set("policy-v1", this.state);
     }
     this.id = this.state.server_id;
-    if (this.state.group_id !== group) this.hold = "mesh_membership_changed";
+    this.membership = new MeshMembership(this);
+    if (!this.state.managed_membership && this.state.group_id !== group)
+      this.hold = "mesh_membership_changed";
   }
   transaction(fn) {
     const previous = structuredClone(this.state),
@@ -76,7 +79,10 @@ export class LevelPolicy {
     }
   }
   get levels() {
-    return this.ready && !this.hold && !this.state.operation_id
+    return this.ready &&
+      !this.hold &&
+      !this.state.operation_id &&
+      !this.membership.blocked
       ? this.state.levels
       : [];
   }
@@ -102,6 +108,9 @@ export class LevelPolicy {
   status(busy) {
     return {
       ...this.state,
+      membership_protocol: 1,
+      membership_pending: this.membership.blocked,
+      membership: this.membership.summary(),
       id: this.id,
       protocol: LEVEL_POLICY_PROTOCOL,
       boot_id: this.boot,
@@ -133,6 +142,32 @@ export class LevelPolicy {
       this.hold = body.reason || "mesh_policy_starting";
       return this.status(busy);
     }
+    if (body.action.startsWith("membership-")) {
+      if (
+        [
+          "membership-config",
+          "membership-status",
+          "membership-join-private",
+          "membership-request-private",
+          "membership-record",
+          "membership-outstanding",
+          "membership-check-invite",
+          "membership-verify",
+          "membership-request-token",
+        ].includes(body.action)
+      )
+        return this.membership.apply(body.action, body, busy);
+      return this.transaction(() =>
+        this.membership.apply(body.action, body, busy),
+      );
+    }
+    if (
+      this.membership.blocked &&
+      ["configure", "activate", "begin", "grant", "commit", "reserve"].includes(
+        body.action,
+      )
+    )
+      throw fail("mesh_membership_pending", 409);
     const result = this.transaction(() => this.change(body, busy));
     return result ?? this.status(busy);
   }
@@ -351,12 +386,10 @@ export function level_handler(policy, busy, production) {
       if (req.body.action === "activate") production?.resumePolicy?.();
       res.set("Cache-Control", "no-store").json(result);
     } catch (error) {
-      res
-        .status(error.status || 503)
-        .json({
-          error: error.status ? error.code : "mesh_assignment_failed",
-          ...(error.details && { details: error.details }),
-        });
+      res.status(error.status || 503).json({
+        error: error.status ? error.code : "mesh_assignment_failed",
+        ...(error.details && { details: error.details }),
+      });
     }
   };
 }

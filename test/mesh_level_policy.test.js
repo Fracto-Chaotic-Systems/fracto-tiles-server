@@ -234,3 +234,85 @@ test("a forged commit without a reservation cannot release or acquire claims", (
     /overlapping_mesh_levels/,
   );
 });
+
+test("membership commits roll back both identity state and private connections on SQLite failure", async (t) => {
+  const { createHash } = await import("node:crypto");
+  const f = fixture(t);
+  let p = f.policy;
+  configure(p);
+  const assigned = assign(p, [11]);
+  p.apply({ action: "delivered", id: assigned.id });
+  const candidate = "candidate",
+    ids = [p.id, candidate].sort();
+  const proposal = {
+    id: "membership-atomic",
+    coordinator: p.id,
+    candidate,
+    group_id: "default",
+    old_revision: "group",
+    old_members: [p.id],
+    members: [
+      { id: p.id, url: "http://current.lab:3000" },
+      { id: candidate, url: "http://new.lab:3000" },
+    ],
+    snapshots: [
+      {
+        id: p.id,
+        revision: p.state.revision,
+        membership_revision: "group",
+        levels: [11],
+      },
+      { id: candidate, revision: "new", membership_revision: null, levels: [] },
+    ],
+    revision: createHash("sha256")
+      .update(JSON.stringify(["default", ids]))
+      .digest("hex"),
+  };
+  p.apply({
+    action: "membership-prepare",
+    proposal,
+    connections: [
+      {
+        id: candidate,
+        url: "http://new.lab:3000",
+        endpoint: "http://new.lab:3000/api/admin",
+        token: "a".repeat(64),
+      },
+    ],
+  });
+  p.sql.exec(
+    "CREATE TRIGGER fail_membership_config BEFORE INSERT ON inventory_values WHEN NEW.collection='mesh-membership' AND NEW.key='configuration' BEGIN SELECT RAISE(ABORT,'test failure'); END",
+  );
+  assert.throws(
+    () =>
+      p.apply({
+        action: "membership-apply",
+        proposal,
+        phase: "committed",
+        grants: ids,
+      }),
+    /test failure/,
+  );
+  assert.deepEqual(p.state.members, [p.id]);
+  assert.equal(p.membership.config, undefined);
+  assert.equal(p.membership.stage.phase, "prepared");
+  p.sql.exec("DROP TRIGGER fail_membership_config");
+  p.apply({
+    action: "membership-apply",
+    proposal,
+    phase: "committed",
+    grants: ids,
+  });
+  assert.equal(p.state.managed_membership, true);
+  assert.deepEqual(p.levels, []);
+  assert.throws(
+    () => p.apply({ action: "membership-finish", proposal, acks: [] }),
+    /mesh_membership_changed/,
+  );
+  p.apply({ action: "membership-finish", proposal, acks: ids });
+  p = f.reopen();
+  assert.deepEqual(p.state.levels, [11]);
+  assert.deepEqual(p.levels, []);
+  assert.equal(p.membership.config.connections[0].token, "a".repeat(64));
+  assert.equal(p.state.members.length, 2);
+});
