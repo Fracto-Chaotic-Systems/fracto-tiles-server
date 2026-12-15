@@ -606,3 +606,7 @@ Common failures:
 - **Startup update is blocked:** commit, stash, or revert tracked changes in this repository.
 
 `tiles.csv` is a local export and is intentionally ignored by this repository.
+
+## Configuration application
+
+The root-owned Servers **config** tab saves environment overrides and reports effective service snapshots through a private SDK adapter. This service registers live handlers for `FRACTO_MESH_LAB_BYPASS` and `FRACTO_ADMIN_SYNC_LAB_BYPASS`: worker authorization reads these values for each request. Production activation and browser limits remain startup settings and require an application restart. Level assignment, membership and overlap checks retain their existing workflows. Deploy matching root/SDK, admin and UI revisions together.

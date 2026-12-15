@@ -1,3 +1,11 @@
+import { register_configuration_handler } from "@fracto/sdk/utils/ConfigurationRuntime.js";
+// These policy functions read process.env on every authorized request.
+for (const name of ["FRACTO_MESH_LAB_BYPASS", "FRACTO_ADMIN_SYNC_LAB_BYPASS"]) {
+  register_configuration_handler(name, {
+    apply(value) { if (value === null) delete process.env[name]; else process.env[name] = value; },
+    read() { return process.env[name] ?? null; },
+  });
+}
 import {LevelPolicy, level_handler} from "./terrain/LevelPolicy.js";
 import { Production } from "./terrain/Production.js";
 import { MeshFileSync } from "./terrain/Sync.js";
