@@ -1,3 +1,4 @@
+import { create_service_cors } from "@fracto/sdk/utils/Cors.js";
 import { create_terrain_cache_handlers } from "../terrain/Jobs.js";
 import { LevelPolicy } from "../terrain/LevelPolicy.js";
 import test from "node:test";
@@ -12,7 +13,11 @@ import { build_browser_mesh } from "@fracto/sdk/terrain/BrowserMesh.js";
 import FractoUtil from "@fracto/sdk/FractoUtil.js";
 import { MeshFileSync } from "../terrain/Sync.js";
 import { Production } from "../terrain/Production.js";
-import { work_routes } from "../terrain/WorkRoutes.js";
+import {
+  mesh_lab_origins,
+  mesh_principal,
+  work_routes,
+} from "../terrain/WorkRoutes.js";
 import { lifecycle_fixture, source } from "./mesh_lifecycle_helpers.js";
 
 function assign(policy, levels) {
@@ -157,11 +162,12 @@ test("lease expiry, restart, cancellation, stale token fencing and local fallbac
     assert.throws(() => p.check(task.token, "a"), /inactive/);
     assert.equal(p.get(j.id).status, "cancelled");
   }));
-test("isolated lab admits four independent tabs at the assigned level only", () =>
+test("configured LAN lab alias admits independent tabs only at the assigned level", () =>
   fixture(async (p) => {
-    const origin = "http://localhost:3106";
+    const origin = "http://10.0.0.182:3000";
     const env = {
-      FRACTO_UI_ORIGIN: origin,
+      FRACTO_UI_ORIGIN: "http://localhost:3000",
+      FRACTO_LAB_SYNC_ORIGIN: origin,
       FRACTO_MESH_LAB_BYPASS: "true",
       FRACTO_ADMIN_SYNC_LAB_BYPASS: "true",
       FRACTO_AUTH_MODE: "none",
@@ -172,6 +178,13 @@ test("isolated lab admits four independent tabs at the assigned level only", () 
     assign(policy, [3]);
     p.targets.getLevel = indexed("01", "010", "011", "012", "013", "020");
     const app = express();
+    app.use(
+      create_service_cors({
+        env,
+        additional_origins: () => mesh_lab_origins(env),
+        allow_headers: ["Content-Type", "X-Fracto-Mesh-Client"],
+      }),
+    );
     app.use("/mesh-work", work_routes(p, new Set(), env));
     const server = app.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -196,13 +209,39 @@ test("isolated lab admits four independent tabs at the assigned level only", () 
         assert.equal((await request(clients[0])).status, 403);
         env[key] = original;
       }
+      const preflight = await fetch(
+        "http://127.0.0.1:" + server.address().port + "/mesh-work/automate",
+        {
+          method: "OPTIONS",
+          headers: {
+            Origin: origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "X-Fracto-Mesh-Client",
+          },
+        },
+      );
+      assert.equal(preflight.status, 204);
+      assert.equal(
+        preflight.headers.get("access-control-allow-origin"),
+        origin,
+      );
+      assert.equal(
+        preflight.headers.get("access-control-allow-credentials"),
+        "true",
+      );
       assert.equal((await request("local")).status, 403);
       assert.equal(
         (await request(clients[0], "automate", "https://other.example")).status,
         403,
       );
       assert.equal(p.active, undefined);
-      const first = await (await request(clients[0])).json();
+      const response = await request(
+        clients[0],
+        "automate",
+        env.FRACTO_UI_ORIGIN,
+      );
+      assert.equal(response.status, 200);
+      const first = await response.json();
       assert.equal((await request(clients[0])).status, 429);
       const others = await Promise.all(
         clients.slice(1, 4).map(async (id) => (await request(id)).json()),
@@ -894,3 +933,66 @@ test("persisted production waits for policy activation before resuming", () =>
     assert.equal(restarted.active.id, job.id);
     await restarted.cancel(job.id);
   }));
+
+test("lab worker aliases are exact, account-independent and never active outside explicit lab mode", () => {
+  const origin = "http://10.0.0.182:3000",
+    client = randomUUID();
+  const env = {
+    FRACTO_UI_ORIGIN: "http://localhost:3000",
+    FRACTO_LAB_SYNC_ORIGIN: origin,
+    FRACTO_MESH_LAB_BYPASS: "true",
+    FRACTO_ADMIN_SYNC_LAB_BYPASS: "true",
+    FRACTO_AUTH_MODE: "none",
+    FRACTO_AUTH_REQUIRED: "false",
+  };
+  const req = { method: "POST", headers: { origin }, get: () => client };
+  assert.equal(mesh_principal(req, null, new Set(), env), "lab:" + client);
+  const referer = {
+    ...req,
+    method: "GET",
+    headers: { referer: origin + "/tiles" },
+  };
+  assert.equal(mesh_principal(referer, null, new Set(), env), "lab:" + client);
+  assert.equal(
+    mesh_principal({ ...referer, method: "POST" }, null, new Set(), env),
+    null,
+  );
+  for (const bad of [
+    "http://10.0.0.98:3000",
+    "http://10.0.0.182:3001",
+    origin + "/",
+    origin + "/tiles",
+    "null",
+    origin + ", http://other",
+  ])
+    assert.equal(
+      mesh_principal(
+        { ...req, headers: { origin: bad } },
+        null,
+        new Set(),
+        env,
+      ),
+      null,
+    );
+  for (const alias of [
+    "*",
+    "http://user:secret@10.0.0.182:3000",
+    origin + "/tiles",
+    origin + "?x=1",
+  ])
+    assert.equal(
+      mesh_principal(req, null, new Set(), {
+        ...env,
+        FRACTO_LAB_SYNC_ORIGIN: alias,
+      }),
+      null,
+    );
+  assert.equal(mesh_principal(req, { id: "unapproved" }, new Set(), env), null);
+  assert.equal(
+    mesh_principal(req, { id: "approved" }, new Set(["approved"]), {
+      ...env,
+      FRACTO_AUTH_MODE: "oidc",
+    }),
+    "user:approved",
+  );
+});

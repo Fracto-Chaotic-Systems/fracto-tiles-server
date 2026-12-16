@@ -333,3 +333,8 @@ peer/internal contracts, deployment order and recovery. Run the root
 `test:mesh-levels` suite for three-node races and disk-backed restart checks.
 
 `Membership.js` owns private enrollment and group transition records in the same SQLite owner. All-member prepare barriers fence production and level edits, commit atomically installs private connections and the new group identity, and completion requires every commit acknowledgement. Configured level lists are unchanged. Read-only summaries redact all peer/temporary secrets. Startup validates persisted UI-managed membership before resuming jobs.
+
+`WorkRoutes.mesh_lab_origins` supplies the same canonical UI/LAN lab allowlist to
+worker authorization and credentialed CORS. It is evaluated per request, so live
+lab flag changes also revoke LAN access. Browser worker UUIDs still scope leases;
+alias access cannot acquire another server's level or bypass assignment holds.

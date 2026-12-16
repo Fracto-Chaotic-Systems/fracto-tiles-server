@@ -2,18 +2,24 @@ import express from "express";
 import { MAX_MESH_BYTES } from "./Sync.js";
 import { cors_origin } from "@fracto/sdk/utils/Cors.js";
 
-// Lab IDs distinguish concurrent leases. They are not login credentials.
-export function mesh_principal(req, user, allowed, env = process.env) {
-  if (user?.id != null)
-    return allowed.has(String(user.id)) ? "user:" + user.id : null;
+/** Only explicit anonymous worker mode trusts the configured lab UI alias. */
+export function mesh_lab_origins(env = process.env) {
   if (
     env.FRACTO_MESH_LAB_BYPASS !== "true" ||
     env.FRACTO_ADMIN_SYNC_LAB_BYPASS !== "true" ||
     env.FRACTO_AUTH_MODE !== "none" ||
     env.FRACTO_AUTH_REQUIRED !== "false"
   )
-    return null;
-  const expected = cors_origin(env.FRACTO_UI_ORIGIN);
+    return [];
+  return [env.FRACTO_UI_ORIGIN, env.FRACTO_LAB_SYNC_ORIGIN]
+    .map((value) => cors_origin(value))
+    .filter(Boolean);
+}
+
+// Lab IDs distinguish concurrent leases. They are not login credentials.
+export function mesh_principal(req, user, allowed, env = process.env) {
+  if (user?.id != null)
+    return allowed.has(String(user.id)) ? "user:" + user.id : null;
   let origin = req.headers.origin;
   if (!origin && req.method === "GET" && req.headers.referer) {
     try {
@@ -22,7 +28,10 @@ export function mesh_principal(req, user, allowed, env = process.env) {
       return null;
     }
   }
-  if (!expected || origin !== expected) return null;
+  if (
+    !mesh_lab_origins(env).includes(cors_origin(origin, { serialized: true }))
+  )
+    return null;
   const client = req.get("X-Fracto-Mesh-Client");
   return /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
     client,

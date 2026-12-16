@@ -610,3 +610,11 @@ Common failures:
 ## Configuration application
 
 The root-owned Servers **config** tab saves environment overrides and reports effective service snapshots through a private SDK adapter. This service registers live handlers for `FRACTO_MESH_LAB_BYPASS` and `FRACTO_ADMIN_SYNC_LAB_BYPASS`: worker authorization reads these values for each request. Production activation and browser limits remain startup settings and require an application restart. Level assignment, membership and overlap checks retain their existing workflows. Deploy matching root/SDK, admin and UI revisions together.
+
+Anonymous lab mesh workers may connect from either `FRACTO_UI_ORIGIN` or the
+already configured `FRACTO_LAB_SYNC_ORIGIN`. Both worker authorization and worker
+CORS reuse those exact validated origins while both lab bypasses are enabled,
+auth mode is `none` and authentication is not required. No generator account or
+manual origin edits are needed for the configured LAN alias. Other service CORS
+policies and authenticated generator allowlists are unchanged. Deploy the matching
+root SDK and tiles revisions, then restart the tiles process to load this change.

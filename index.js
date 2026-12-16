@@ -9,7 +9,7 @@ for (const name of ["FRACTO_MESH_LAB_BYPASS", "FRACTO_ADMIN_SYNC_LAB_BYPASS"]) {
 import {LevelPolicy, level_handler} from "./terrain/LevelPolicy.js";
 import { Production } from "./terrain/Production.js";
 import { MeshFileSync } from "./terrain/Sync.js";
-import { work_routes, recovery_routes, mesh_principal } from "./terrain/WorkRoutes.js";
+import { work_routes, recovery_routes, mesh_principal, mesh_lab_origins } from "./terrain/WorkRoutes.js";
 import express from 'express'
 import {create_service_cors} from '@fracto/sdk/utils/Cors.js'
 import chalk from 'chalk'
@@ -72,6 +72,7 @@ if (cache_metadata.created_at) {
 const app = express()
 const service_cors = create_service_cors()
 const mesh_cors = create_service_cors({
+   additional_origins: () => mesh_lab_origins(),
    allow_headers: ["Content-Type", "X-Requested-With", "X-Fracto-Service-Token", "X-Fracto-Mesh-Client"],
 })
 await initialize_mesh_storage()
