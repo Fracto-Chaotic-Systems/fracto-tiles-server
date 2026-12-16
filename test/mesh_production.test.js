@@ -1,6 +1,7 @@
+import { MeshReplication } from "../terrain/Replication.js";
 import { create_service_cors } from "@fracto/sdk/utils/Cors.js";
 import { create_terrain_cache_handlers } from "../terrain/Jobs.js";
-import { LevelPolicy } from "../terrain/LevelPolicy.js";
+import { LevelPolicy, level_handler } from "../terrain/LevelPolicy.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -54,7 +55,7 @@ const plan = (...codes) => ({
     bounds: FractoUtil.bounds_from_short_code(short_code),
   })),
 });
-function fixture(fn) {
+function fixture(fn, withPolicy = false) {
   return lifecycle_fixture(
     "shortcode",
     async ({ options, write, filename }) => {
@@ -73,6 +74,7 @@ function fixture(fn) {
           await store.close();
         }
         store = await new MeshInventoryStore(config).initialize();
+        if (withPolicy) store.levelPolicy = new LevelPolicy(store);
         p = new Production(
           new MeshFileSync({
             inventory_store: store,
@@ -996,3 +998,78 @@ test("lab worker aliases are exact, account-independent and never active outside
     "user:approved",
   );
 });
+
+test("offline ownership activation resumes a persisted level 13 job and publishes meshes locally", () =>
+  fixture(async (p, file, open, time) => {
+    const code = "0100000000000",
+      nextCode = "0100000000001";
+    assign(p.store.levelPolicy, [13]);
+    const job = p.enqueue({ ...plan(code, nextCode), level: 13 });
+    p = await open();
+    const replication = new MeshReplication(p.sync, ["offline-peer"], p, p.now);
+    assert.equal(p.active, undefined);
+    assert.deepEqual(p.store.levelPolicy.levels, []);
+    let reply;
+    await level_handler(
+      p.store.levelPolicy,
+      () => false,
+      p,
+    )(
+      {
+        body: {
+          action: "resume",
+          group_id: "default",
+          membership_revision: "test",
+          peer_revision: "test",
+        },
+      },
+      {
+        set() {
+          return this;
+        },
+        json(value) {
+          reply = value;
+        },
+        status(status) {
+          throw Error("unexpected HTTP " + status);
+        },
+      },
+    );
+    assert.equal(reply.resumed, true);
+    assert.equal(p.active.id, job.id);
+    time(2000);
+    await p.tick();
+    const first = replication.claim({ peer: "offline-peer" });
+    assert.equal(first.records.length, 1);
+    replication.queue.finish({
+      peer: "offline-peer",
+      lease: first.lease,
+      results: first.records.map((row) => ({
+        code: row.short_code,
+        sha256: row.sha256,
+        status: "retry",
+      })),
+    });
+    await p.tick();
+    await p.tick();
+    assert.equal(p.get(job.id).created, 2);
+    assert.equal(p.get(job.id).level, 13);
+    assert.ok((await fs.stat(file(code))).isFile());
+    assert.ok((await fs.stat(file(nextCode))).isFile());
+    time(62000);
+    const catchup = replication.claim({ peer: "offline-peer" });
+    assert.deepEqual(
+      new Set(catchup.records.map((row) => row.short_code)),
+      new Set([code, nextCode]),
+    );
+    replication.queue.finish({
+      peer: "offline-peer",
+      lease: catchup.lease,
+      results: catchup.records.map((row) => ({
+        code: row.short_code,
+        sha256: row.sha256,
+        status: "stored",
+      })),
+    });
+    assert.equal(replication.claim({ peer: "offline-peer" }).records.length, 0);
+  }, true));

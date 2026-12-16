@@ -618,3 +618,9 @@ auth mode is `none` and authentication is not required. No generator account or
 manual origin edits are needed for the configured LAN alias. Other service CORS
 policies and authenticated generator allowlists are unchanged. Deploy the matching
 root SDK and tiles revisions, then restart the tiles process to load this change.
+
+Previously committed mesh levels remain usable while another lab server is down,
+including after this server restarts with unchanged local membership/configuration.
+New servers, uncommitted level changes and known conflicts stay paused. Mesh files
+publish locally without waiting for peer delivery; the durable outbox and later
+mesh synchronization fill remote gaps. An offline peer's levels stay reserved.

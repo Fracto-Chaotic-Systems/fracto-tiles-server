@@ -23,3 +23,5 @@ and file checksum verification for the two-server replication benchmark.
 `mesh_level_policy.test.js` reopens disk-backed SQLite settings and reservations to verify migration backups, stable identity, startup holds, all-member grants, abort tombstones and delayed-message sequence fencing.
 
 The level fixture now reopens actual SQLite files, including private membership state, and deletes only its uniquely created OS temporary directory on exit. The membership rollback test injects a SQLite failure and verifies identity/configuration stay atomic, completion requires all receipts, and credentials survive a real disk reopen.
+
+Offline continuity tests restore only committed unchanged ownership, retain conflict holds across disk restart, block unfinished transitions and resume a persisted level-13 job. That job publishes two mesh files while delivery fails; the durable outbox then acknowledges both after simulated peer recovery.

@@ -314,7 +314,8 @@ leaves the other acknowledgements intact.
 
 `LevelPolicy.js` owns versioned local levels, stable installation identity,
 operation decisions and durable exclusive participant claims in SQLite. Startup
-holds generation until admin peer reconciliation activates the policy. New
+recovers unchanged committed levels through the admin coordinator even when peers
+are offline; new claims still require all-member reconciliation. New
 installations, unrestricted legacy state and interrupted partner divisions start
 paused; committed legacy lists are held candidates until all-member approval.
 The old `division` record remains unchanged as the migration backup.
@@ -338,3 +339,9 @@ peer/internal contracts, deployment order and recovery. Run the root
 worker authorization and credentialed CORS. It is evaluated per request, so live
 lab flag changes also revoke LAN access. Browser worker UUIDs still scope leases;
 alias access cannot acquire another server's level or bypass assignment holds.
+
+Private level action `resume` restores only committed levels when the configured
+group, membership revision and peer configuration still match durable state. It
+cannot bypass pending operations/membership or recorded safety holds. `hold`
+persists detected conflicts until full valid reconciliation clears them. The
+level handler resumes persisted production jobs after either recovery path.

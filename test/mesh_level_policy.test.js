@@ -316,3 +316,75 @@ test("membership commits roll back both identity state and private connections o
   assert.equal(p.membership.config.connections[0].token, "a".repeat(64));
   assert.equal(p.state.members.length, 2);
 });
+
+const resume = (policy) =>
+  policy.apply({
+    action: "resume",
+    group_id: "default",
+    membership_revision: "group",
+    peer_revision: "peers",
+  });
+
+test("offline restart restores only committed ownership with unchanged local configuration", (t) => {
+  const f = fixture(t);
+  configure(f.policy);
+  assign(f.policy, [13]);
+  let p = f.reopen();
+  for (const mismatch of [
+    { group_id: "another" },
+    { membership_revision: "changed" },
+    { peer_revision: "changed" },
+  ]) {
+    assert.equal(
+      p.apply({
+        action: "resume",
+        group_id: "default",
+        membership_revision: "group",
+        peer_revision: "peers",
+        ...mismatch,
+      }).resumed,
+      false,
+    );
+    assert.deepEqual(p.levels, []);
+  }
+  assert.equal(resume(p).resumed, true);
+  p.require(13);
+  assert.throws(() => p.require(12), /mesh_level_not_assigned/);
+  p.apply({
+    action: "begin",
+    request_id: randomUUID(),
+    levels: [13, 14],
+    expected_revision: p.state.revision,
+    membership_revision: "group",
+  });
+  p = f.reopen();
+  assert.equal(resume(p).resumed, false);
+  assert.deepEqual(p.levels, []);
+});
+
+test("new and legacy candidates cannot resume offline; known safety holds remain durable", (t) => {
+  for (const legacy of [undefined, { levels: [13], pending: false }]) {
+    const f = fixture(t, legacy);
+    configure(f.policy);
+    assert.equal(resume(f.policy).resumed, false);
+  }
+  const f = fixture(t);
+  configure(f.policy);
+  assign(f.policy, [13]);
+  for (const reason of [
+    "overlapping_mesh_levels",
+    "mesh_duplicate_server_id",
+    "mesh_membership_changed",
+  ]) {
+    f.policy.apply({ action: "hold", reason });
+    let p = f.reopen();
+    assert.equal(p.hold, reason);
+    assert.equal(resume(p).resumed, false);
+    assert.deepEqual(p.levels, []);
+    p.apply({ action: "activate" });
+    p = f.reopen();
+    assert.equal(resume(p).resumed, true);
+  }
+  f.policy.membership.db.set("stage", { proposal: { id: randomUUID() } });
+  assert.throws(() => resume(f.policy), /mesh_membership_pending/);
+});

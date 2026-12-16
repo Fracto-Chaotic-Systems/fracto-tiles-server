@@ -57,6 +57,7 @@ export class LevelPolicy {
     }
     this.id = this.state.server_id;
     this.membership = new MeshMembership(this);
+    if (this.state.resume_blocked) this.hold = this.state.resume_blocked;
     if (!this.state.managed_membership && this.state.group_id !== group)
       this.hold = "mesh_membership_changed";
   }
@@ -139,8 +140,13 @@ export class LevelPolicy {
           .map((row) => JSON.parse(row.value)),
       };
     if (body.action === "hold") {
-      this.hold = body.reason || "mesh_policy_starting";
-      return this.status(busy);
+      return this.transaction(() => {
+        this.hold = body.reason || "mesh_policy_starting";
+        // A known conflict must not disappear merely because this process restarts.
+        if (this.hold !== "mesh_policy_starting")
+          this.state.resume_blocked = this.hold;
+        return this.status(busy);
+      });
     }
     if (body.action.startsWith("membership-")) {
       if (
@@ -163,9 +169,15 @@ export class LevelPolicy {
     }
     if (
       this.membership.blocked &&
-      ["configure", "activate", "begin", "grant", "commit", "reserve"].includes(
-        body.action,
-      )
+      [
+        "configure",
+        "activate",
+        "resume",
+        "begin",
+        "grant",
+        "commit",
+        "reserve",
+      ].includes(body.action)
     )
       throw fail("mesh_membership_pending", 409);
     const result = this.transaction(() => this.change(body, busy));
@@ -193,6 +205,25 @@ export class LevelPolicy {
         });
         break;
       }
+      case "resume":
+        // Availability recovery restores only this installation's durable ownership.
+        // New claims and unfinished transitions still need their coordination barriers.
+        if (
+          state.migration !== "complete" ||
+          !state.members?.includes(this.id) ||
+          state.operation_id ||
+          state.resume_blocked ||
+          (this.hold && this.hold !== "mesh_policy_starting") ||
+          state.group_id !== body.group_id ||
+          !state.membership_revision ||
+          state.membership_revision !== body.membership_revision ||
+          !state.peer_revision ||
+          state.peer_revision !== body.peer_revision
+        )
+          return { resumed: false };
+        this.ready = true;
+        this.hold = null;
+        return { resumed: true };
       case "activate":
         if (
           !state.members ||
@@ -202,6 +233,7 @@ export class LevelPolicy {
           throw fail("mesh_policy_starting", 503);
         this.ready = true;
         this.hold = null;
+        state.resume_blocked = null;
         break;
       case "begin": {
         const id = policy_id(body.request_id),
@@ -381,9 +413,10 @@ export function level_handler(policy, busy, production) {
       const result = policy.store.enqueue
         ? await policy.store.enqueue(run)
         : run();
-      if (["commit", "activate", "hold"].includes(req.body.action))
+      if (["commit", "activate", "resume", "hold"].includes(req.body.action))
         production?.targets.reset();
-      if (req.body.action === "activate") production?.resumePolicy?.();
+      if (["activate", "resume"].includes(req.body.action))
+        production?.resumePolicy?.();
       res.set("Cache-Control", "no-store").json(result);
     } catch (error) {
       res.status(error.status || 503).json({
