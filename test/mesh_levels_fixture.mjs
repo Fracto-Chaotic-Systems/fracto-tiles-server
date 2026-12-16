@@ -12,8 +12,14 @@ if (process.argv.includes("--serve-fixture")) {
   );
   const stores = new Map(),
     policies = new Map();
-  for (const epoch of ["A", "B", "C", "D", "E"]) {
+  const open = (epoch) => {
     const db = new DatabaseSync(path.join(root, epoch + ".sqlite"));
+    // Match the production inventory journal, including durable FULL commits.
+    db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
+    return db;
+  };
+  for (const epoch of ["A", "B", "C", "D", "E"]) {
+    const db = open(epoch);
     db.exec(
       "CREATE TABLE inventory_values(collection TEXT,key TEXT,value TEXT,PRIMARY KEY(collection,key))",
     );
@@ -39,6 +45,14 @@ if (process.argv.includes("--serve-fixture")) {
     return policies.get(id);
   };
   await serve_fixture(express(), express, {
+    storage({ id }) {
+      const db = stores.get(id).journal.db;
+      return {
+        journal_mode: db.prepare("PRAGMA journal_mode").get().journal_mode,
+        synchronous: db.prepare("PRAGMA synchronous").get().synchronous,
+        busy_timeout: db.prepare("PRAGMA busy_timeout").get().timeout,
+      };
+    },
     seed({ id, division }) {
       stores
         .get(id)
@@ -54,9 +68,7 @@ if (process.argv.includes("--serve-fixture")) {
     reopen({ id }) {
       policies.delete(id);
       stores.get(id).journal.db.close();
-      stores.get(id).journal.db = new DatabaseSync(
-        path.join(root, id + ".sqlite"),
-      );
+      stores.get(id).journal.db = open(id);
       return policy(id).status();
     },
     epoch({ id }) {
