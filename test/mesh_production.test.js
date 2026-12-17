@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import { build_browser_mesh } from "@fracto/sdk/terrain/BrowserMesh.js";
 import FractoUtil from "@fracto/sdk/FractoUtil.js";
+import { plan_mesh_transform } from "@fracto/sdk/terrain/TransformPlan.js";
 import { MeshFileSync } from "../terrain/Sync.js";
 import { Production } from "../terrain/Production.js";
 import {
@@ -494,6 +495,42 @@ function indexed(...codes) {
       }),
   });
 }
+
+test("automatic spatial order matches manual regions across batches without mutating the index", () =>
+  fixture(async (p) => {
+    const codes = Array.from({ length: 128 }, (_, n) =>
+      n.toString(4).padStart(4, "0"),
+    );
+    // Deliberately interleave x coordinates and split each column into packets.
+    const data = indexed(...codes.reverse())(4);
+    for (const column of data.columns) {
+      Object.freeze(column.tiles[0]);
+      Object.freeze(column.tiles);
+      Object.freeze(column);
+    }
+    Object.freeze(data.columns);
+    p.targets.getLevel = (level) => (level === 4 ? data : null);
+    const region = { focal_point: { x: 0, y: 0 }, scope: 4 };
+    const expected = plan_mesh_transform(
+      { level: 4, count: codes.length, region },
+      data,
+      p.store.inventory,
+    ).tiles.map((tile) => tile.short_code);
+    const actual = [];
+    const sizes = [];
+    for (let n = 0; n < codes.length; n++) {
+      const task = await p.claim("browser", true);
+      assert.ok(task?.token);
+      if (n % 64 === 0) sizes.push(p.active.total);
+      actual.push(task.metadata.short_code);
+      p.complete(p.check(task.token, "browser"), "reused", {});
+      if (p.active.processed === p.active.total) p.stop("completed");
+    }
+    assert.deepEqual(sizes, [64, 64]);
+    assert.deepEqual(actual, expected);
+    assert.equal(new Set(actual).size, codes.length);
+  }));
+
 test("a shared automation run keeps its total and progress across the 64 tile boundary", () =>
   fixture(async (p) => {
     const codes = Array.from({ length: 70 }, (_, i) =>
@@ -571,9 +608,9 @@ test("automation discovers new work, skips unresolved legacy codes and honors ca
     p.targets.getLevel = indexed("00", "01", "02", "010");
     assert.equal(await p.claim("manual"), null);
     const first = await p.claim("auto", true);
-    assert.equal(first.metadata.short_code, "01");
+    assert.equal(first.metadata.short_code, "02");
     assert.equal(p.active.total, 2);
-    assert.equal((await p.claim("other", true)).metadata.short_code, "02");
+    assert.equal((await p.claim("other", true)).metadata.short_code, "01");
     await p.cancel(first.job_id);
     assert.ok(p.targets.view().paused);
     assert.equal(await p.claim("auto", true), null);
@@ -1215,7 +1252,7 @@ test("HTTP long-poll claim cancellation leaves no leases, while legacy requests 
     }
   }));
 
-test("twenty clients share two work lanes and each receives a distinct assigned-level tile", () =>
+test("twenty automatic clients share two lanes with unique spatially ordered assigned-level tiles", () =>
   fixture(async (p) => {
     p.browserLimit = 2;
     const policy = (p.store.levelPolicy = new LevelPolicy(p.store));
@@ -1224,7 +1261,17 @@ test("twenty clients share two work lanes and each receives a distinct assigned-
       { length: 20 },
       (_, n) => "00" + n.toString(4).padStart(3, "0"),
     );
-    p.enqueue({ ...plan(...codes), level: 5 });
+    p.targets.getLevel = indexed(...codes.slice().reverse());
+    await p.targets.discover();
+    const expected = plan_mesh_transform(
+      {
+        level: 5,
+        count: codes.length,
+        region: { focal_point: { x: 0, y: 0 }, scope: 4 },
+      },
+      p.targets.getLevel(5),
+      p.store.inventory,
+    ).tiles.map((tile) => tile.short_code);
     let peak = 0;
     p.sync.read_tile = async () => {
       peak = Math.max(peak, p.leases.size);
@@ -1241,6 +1288,7 @@ test("twenty clients share two work lanes and each receives a distinct assigned-
       }),
     );
     assert.equal(new Set(seen).size, 20);
+    assert.deepEqual(seen, expected);
     assert.ok(seen.every((code) => code.length === 5));
     assert.ok(peak <= 2);
     assert.equal(p.browserClaims.entries.size, 0);

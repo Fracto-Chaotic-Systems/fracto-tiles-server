@@ -346,6 +346,15 @@ cannot bypass pending operations/membership or recorded safety holds. `hold`
 persists detected conflicts until full valid reconciliation clears them. The
 level handler resumes persisted production jobs after either recovery path.
 
+Automatic generation visits targets in configured priority order and assigned
+levels in ascending order. Within each target/level, it visits tiles left to
+right, then top to bottom within each column, matching manual region plans.
+The order spans batch boundaries (up to64 tiles per batch), independent of index
+packet arrival order. A copied column view merges split columns and sorts one
+column's tiles at a time without changing the shared index. Existing persisted
+batches finish in their saved order; newly discovered batches use spatial order.
+Lease retries can revisit earlier tiles, and completion order depends on clients.
+
 `BrowserClaims.js` schedules waiting browsers in arrival order. POST
 `/mesh-work/{claim,automate}?wait_ms=20000` waits for capacity rather than making
 clients race through repeated empty polls. The normal lease/source/result contract

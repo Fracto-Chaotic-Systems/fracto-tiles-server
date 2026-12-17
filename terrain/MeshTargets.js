@@ -13,6 +13,29 @@ const initial = {
   targets: [{ id: "default", first: 2, last: 34, region: null }],
 };
 
+// Match manual region plans without materializing every tile in the level.
+// Packet loading can split one x coordinate across several column entries.
+// Merge those entries before sorting y, and never reorder the shared index.
+function* spatial_candidates(level, data, region, eligible) {
+  const columns = data.columns.slice().sort((a, b) => a.left - b.left);
+  for (let i = 0; i < columns.length; ) {
+    const left = columns[i].left;
+    const tiles = [];
+    do {
+      for (const tile of columns[i++].tiles) tiles.push(tile);
+    } while (i < columns.length && columns[i].left === left);
+    // All tiles have the same level/height, so descending bottom also means
+    // descending top, exactly as in plan_mesh_transform.
+    tiles.sort((a, b) => b.bottom - a.bottom);
+    yield* transform_candidates(
+      level,
+      { columns: [{ left, tiles }] },
+      region,
+      eligible,
+    );
+  }
+}
+
 // Discovery runs on automation claims only. Never scan the index on startup.
 export default class MeshTargets {
   constructor(production, getLevel) {
@@ -184,7 +207,7 @@ export default class MeshTargets {
         const seen = new Set();
         let tiles = [],
           visited = 0;
-        for (const tile of transform_candidates(level, data, region, (code) =>
+        for (const tile of spatial_candidates(level, data, region, (code) =>
           this.p.recovery.eligible(code),
         )) {
           if (tile && !seen.has(tile.short_code)) {
