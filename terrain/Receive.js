@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { trace_activity } from "@fracto/sdk/utils/TelemetryContext.js";
 import { performance } from "node:perf_hooks";
 import { MESH_VALIDATION_VERSION } from "@fracto/sdk/terrain/InventoryJournal.js";
 import {
@@ -21,6 +22,13 @@ async function settled(values, operation) {
  * Never acknowledge or release a lease while a publication is still running.
  */
 export async function receive_meshes(sync, transfers) {
+  return trace_activity(
+    "mesh.receive",
+    () => receive_observed(sync, transfers),
+    { itemCount: transfers?.length || 0 },
+  );
+}
+async function receive_observed(sync, transfers) {
   if (
     !Array.isArray(transfers) ||
     transfers.length < 1 ||
@@ -34,7 +42,10 @@ export async function receive_meshes(sync, transfers) {
   const timed = async (key, fn) => {
     const t = performance.now();
     try {
-      return await fn();
+      return await trace_activity(
+        `mesh.${key === "commit_ms" ? "commit" : key === "publication_ms" ? "publish" : key === "validation_ms" ? "validate" : "receive"}`,
+        fn,
+      );
     } finally {
       timing[key] = performance.now() - t;
     }
@@ -136,6 +147,18 @@ export async function receive_meshes(sync, transfers) {
         changed_during_read ||= fail("mesh_snapshot_changed");
     }
     await timed("commit_ms", () => store.journal.append_many(events));
+    for (const [i, file] of files.entries()) {
+      if (
+        publications[i].status === "fulfilled" &&
+        observations[i].status === "fulfilled" &&
+        store.inventory.get(file.code)?.sha256 === file.record.sha256
+      )
+        trace_activity("mesh.receive.accepted", () => undefined, {
+          itemCount: 1,
+          bytes: file.bytes.length,
+          reason: file.reused ? "reused" : "durably_stored",
+        });
+    }
     const error = [...publications, ...observations].find(
       (r) => r.status === "rejected",
     );

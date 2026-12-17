@@ -1,5 +1,12 @@
 # Terrain cache jobs
 
+Opt-in SDK telemetry records queue/lease, build/validation, durable publication,
+inventory commit and receive/share activity under originating trace context.
+Background job context is private and excluded from API snapshots. Browser leases
+are server-observed activity; they do not claim browser CPU timing.
+The worker-to-owner telemetry relay retains capture timestamps rather than
+stamping worker records when the parent event loop receives them.
+
 Mesh sync protocol 3 uses internal POST `/paged-sessions` to reserve the store.
 Identity advertises `catalog_modes:["metadata-v1"]`; pass `{mode:"metadata-v1"}`
 when opening to page indexed metadata without any file stat/read or source build.

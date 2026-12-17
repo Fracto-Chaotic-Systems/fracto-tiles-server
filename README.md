@@ -1,5 +1,11 @@
 # fracto-tiles-server
 
+This service initializes opt-in Node telemetry at its HTTP entry point and uses
+explicit SDK transport wrappers for outbound calls. Root supplies private scoped
+credentials; request/child activity records preserve originating trace context.
+See the root checkout's `docs/server-telemetry.md` for enablement, retained error
+queries and coverage limits. Application response bodies are unchanged.
+
 The entry point delegates CORS to `@fracto/sdk/utils/Cors.js`, preserving its
 credentialed UI policy, allowed methods/headers and request timing metrics.
 Invalid/multiple origins are not reflected; wildcard responses omit credentials.

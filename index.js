@@ -1,3 +1,6 @@
+import { start_service_telemetry } from "@fracto/sdk/utils/TelemetryRuntime.js";
+import { telemetry_middleware } from "@fracto/sdk/utils/TelemetryHttp.js";
+import { telemetry_runtime } from "@fracto/sdk/utils/TelemetryContext.js";
 import { register_configuration_handler } from "@fracto/sdk/utils/ConfigurationRuntime.js";
 // These policy functions read process.env on every authorized request.
 for (const name of ["FRACTO_MESH_LAB_BYPASS", "FRACTO_ADMIN_SYNC_LAB_BYPASS"]) {
@@ -70,6 +73,8 @@ if (cache_metadata.created_at) {
 }
 
 const app = express()
+start_service_telemetry("fracto-tiles-server");
+app.use(telemetry_middleware);
 const service_cors = create_service_cors()
 const mesh_cors = create_service_cors({
    additional_origins: () => mesh_lab_origins(),
@@ -107,6 +112,8 @@ const production =
         },
       )
     : null;
+if (production)
+  telemetry_runtime()?.register_gauge("mesh.production", () => ({queued: production.active ? Math.max(0, production.active.total - production.active.processed - production.leases.size) : 0, inFlight: production.leases.size, reason: production.active?.paused ? "paused" : production.leases.size ? "active" : "waiting"}));
 if (production)
   app.use(
     "/internal/mesh-recovery",

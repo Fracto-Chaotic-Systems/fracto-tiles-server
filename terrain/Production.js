@@ -1,4 +1,9 @@
 import { BrowserClaims } from "./BrowserClaims.js";
+import {
+  begin_activity,
+  trace_methods,
+  telemetry_context,
+} from "@fracto/sdk/utils/TelemetryContext.js";
 import MeshFailures from "./MeshFailures.js";
 import MeshTargets from "./MeshTargets.js";
 import { randomUUID } from "node:crypto";
@@ -57,6 +62,7 @@ export class Production {
  CREATE INDEX IF NOT EXISTS production_pending ON production_tiles(job,state,idx);
  CREATE UNIQUE INDEX IF NOT EXISTS production_tokens ON production_tiles(token) WHERE token IS NOT NULL;`);
     this.failures = new MeshFailures(this);
+    trace_methods(this, { claim: "mesh.claim", submit: "mesh.receive" });
     this.resumePolicy();
   }
   resumePolicy() {
@@ -114,7 +120,7 @@ export class Production {
   get(id) {
     const j = this.jobs.get(id);
     if (!j) return null;
-    const { plan, ...info } = j;
+    const { plan, telemetry_context: _traceContext, ...info } = j;
     return info;
   }
   busy() {
@@ -136,6 +142,7 @@ export class Production {
       this.jobs.delete(oldest.id);
     }
     const j = {
+      telemetry_context: telemetry_context(),
       id: randomUUID(),
       namespace: this.ns,
       plan: header,
@@ -191,13 +198,37 @@ export class Production {
     return this.get(j.id);
   }
   start() {
+    this.telemetryJob = begin_activity(
+      "mesh.production",
+      { phase: "queued" },
+      this.active?.telemetry_context,
+    );
+    this.telemetryJob.event("started");
     this.localAt = this.now() + (this.browserLimit ? this.localDelay : 0);
-    this.timer = setInterval(() => this.tick().catch(() => this.fail()), 250);
+    this.timer = setInterval(
+      () =>
+        this.telemetryJob
+          .run(() => this.tick())
+          .catch((error) => {
+            this.telemetryJob?.error(error);
+            this.fail();
+          }),
+      250,
+    );
     this.timer.unref();
     this.browserClaims.wake(true);
   }
   stop(status) {
     clearInterval(this.timer);
+    for (const lease of this.leases.values())
+      lease.telemetry?.end("canceled", { reason: "production_stopped" });
+    this.telemetryJob?.end(
+      status === "failed"
+        ? "failed"
+        : status === "cancelled"
+          ? "canceled"
+          : "completed",
+    );
     this.leases.clear();
     const j = this.active;
     if (j.target_id && ["failed", "cancelled"].includes(status))
@@ -267,6 +298,11 @@ export class Production {
   }
   retry(l, diagnostic = "lease_expired") {
     if (!this.leases.delete(l.token)) return;
+    l.telemetry?.error(Error(), {
+      reason:
+        diagnostic === "lease_expired" ? "lease_expired" : "attempt_retry",
+    });
+    l.telemetry?.end("failed");
     l.job.retries = (l.job.retries || 0) + 1;
     this.save(l.job);
     if (l.row.attempts >= 2 && l.user === "local")
@@ -310,6 +346,14 @@ export class Production {
       this.db.exec("ROLLBACK");
       throw e;
     }
+    l.telemetry?.end(
+      state === "failed"
+        ? "failed"
+        : state === "created"
+          ? "completed"
+          : "skipped",
+      { reason: state, bytes: result?.bytes || null },
+    );
     if (j.target_id && this.targets.run) this.targets.run.processed++;
     this.leases.delete(l.token);
     this.browserClaims.wake(true);
@@ -445,6 +489,10 @@ export class Production {
       runtime_height_scale: "navigator_scope/25",
     };
     const l = {
+      telemetry: begin_activity("mesh.worker", {
+        reason: user === "local" ? "local_worker" : "server_observed_browser",
+        phase: "queued",
+      }),
       token,
       user,
       policy_revision: this.store.levelPolicy?.state.revision,
@@ -476,11 +524,12 @@ export class Production {
         return null;
       }
       l.expected = existing?.sha256;
-      const source = await this.sync.read_tile(code);
+      const source = await l.telemetry.run(() => this.sync.read_tile(code));
       this.check(token, user);
       if (!source) throw Error("source unavailable");
       l.json = JSON.stringify(source);
       l.sha = digest(l.json);
+      l.telemetry.event("started", { reason: "lease_prepared" });
       if (
         existing &&
         this.recovery.records.get(code)?.source_sha256 !== l.sha
@@ -546,16 +595,19 @@ export class Production {
     const l = this.check(token, user);
     if (l.committing) reject("commit in progress");
     l.committing = true;
+    l.telemetry?.event("result_received", { bytes: bytes.length });
     try {
       let result;
       if (user === "local") result = this.describe(l.row.code, bytes);
       else {
-        const verified = await compute_mesh({
-          operation: "verify",
-          json: l.json,
-          metadata: l.metadata,
-          bytes,
-        });
+        const verified = await l.telemetry.run(() =>
+          compute_mesh({
+            operation: "verify",
+            json: l.json,
+            metadata: l.metadata,
+            bytes,
+          }),
+        );
         if (!verified) reject("mesh validation failed", 422);
         result = {
           file: mesh_relative_path(l.row.code, this.store.layout),
@@ -565,18 +617,20 @@ export class Production {
         };
       }
       return await this.store.enqueue(async () => {
-        await publish(this.sync, l.row.code, bytes, l.expected, () => {
-          this.check(token, user);
-          if (!this.recovery.eligible(l.row.code)) reject("mesh changed");
-          this.run(
-            "UPDATE production_tiles SET token=?,principal=?,result=? WHERE job=? AND idx=?",
-            token,
-            user,
-            JSON.stringify(result),
-            l.job.id,
-            l.row.idx,
-          );
-        });
+        await l.telemetry.run(() =>
+          publish(this.sync, l.row.code, bytes, l.expected, () => {
+            this.check(token, user);
+            if (!this.recovery.eligible(l.row.code)) reject("mesh changed");
+            this.run(
+              "UPDATE production_tiles SET token=?,principal=?,result=? WHERE job=? AND idx=?",
+              token,
+              user,
+              JSON.stringify(result),
+              l.job.id,
+              l.row.idx,
+            );
+          }),
+        );
         this.complete(l, "created", result);
         return result;
       });

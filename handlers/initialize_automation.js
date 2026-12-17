@@ -1,3 +1,4 @@
+import { telemetry_fetch as fetch } from "@fracto/sdk/utils/TelemetryFetch.js";
 import chalk from "chalk";
 import { internal_service_headers } from "@fracto/sdk/utils/ServiceAuthorization.js";
 

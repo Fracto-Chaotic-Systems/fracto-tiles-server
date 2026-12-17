@@ -1,4 +1,8 @@
 import express from "express";
+import {
+  trace_methods,
+  trace_activity,
+} from "@fracto/sdk/utils/TelemetryContext.js";
 import { MeshReplication } from "./Replication.js";
 import {
   replication_peers,
@@ -65,6 +69,11 @@ export class MeshFileSync {
       publish_file,
     });
     this.sessions = new Map();
+    trace_methods(this, {
+      validate: "mesh.validate",
+      read: "mesh.share",
+      write: "mesh.receive",
+    });
   }
   touch(id, session) {
     clearTimeout(session.timer);
@@ -382,7 +391,13 @@ export class MeshFileSync {
         this.store.journal.append({ type: "begin", short_code: code }),
       );
       try {
-        await timed("publication_ms", () => durable_replace(filename, bytes));
+        await timed("publication_ms", () =>
+          trace_activity(
+            "mesh.publish",
+            () => durable_replace(filename, bytes),
+            { bytes: bytes.length },
+          ),
+        );
       } finally {
         const event = await timed("observation_ms", () =>
           this.store.observation_event(code, true, true),

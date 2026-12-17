@@ -1,4 +1,5 @@
 import { MESH_VALIDATION_VERSION } from "@fracto/sdk/terrain/InventoryJournal.js";
+import { trace_activity } from "@fracto/sdk/utils/TelemetryContext.js";
 import { createHash } from "node:crypto";
 import { durable_replace } from "@fracto/sdk/terrain/DurableFile.js";
 import { compute_mesh } from "./Compute.js";
@@ -44,7 +45,9 @@ export async function publish(
   const sha = digest(bytes);
   let replaced = false;
   try {
-    await durable_replace(name, bytes);
+    await trace_activity("mesh.publish", () => durable_replace(name, bytes), {
+      bytes: bytes.length,
+    });
     replaced = true;
   } finally {
     const event = await store.observation_event(code, true, true);
@@ -55,16 +58,18 @@ export async function publish(
       event.record.status === "ready" &&
       event.record.namespace === store.inventory.namespace
     ) {
-      await store.journal.append_many([
-        event,
-        {
-          type: "validated",
-          version: MESH_VALIDATION_VERSION,
-          namespace: store.inventory.namespace,
-          short_code: code,
-          sha256: sha,
-        },
-      ]);
+      await trace_activity("mesh.commit", () =>
+        store.journal.append_many([
+          event,
+          {
+            type: "validated",
+            version: MESH_VALIDATION_VERSION,
+            namespace: store.inventory.namespace,
+            short_code: code,
+            sha256: sha,
+          },
+        ]),
+      );
     } else if (event) await store.journal.append(event);
   }
   if (store.inventory.get(code)?.sha256 !== sha) reject("readback failed");

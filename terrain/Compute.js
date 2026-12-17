@@ -1,4 +1,5 @@
 import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { trace_activity } from "@fracto/sdk/utils/TelemetryContext.js";
 import { gunzipSync } from "node:zlib";
 import { encode_terrain_mesh } from "@fracto/sdk/terrain/Cache.js";
 import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
@@ -35,6 +36,12 @@ if (!isMainThread)
 let worker,
   chain = Promise.resolve();
 export function compute_mesh(task) {
+  return trace_activity(
+    task.operation === "build" ? "mesh.build" : "mesh.validate",
+    () => compute_observed(task),
+  );
+}
+function compute_observed(task) {
   const next = chain.then(
     () =>
       new Promise((resolve, reject) => {

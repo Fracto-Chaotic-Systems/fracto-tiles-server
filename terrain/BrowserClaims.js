@@ -1,3 +1,4 @@
+import { bind_telemetry } from "@fracto/sdk/utils/TelemetryContext.js";
 const busy = (message) => Object.assign(Error(message), { status: 429 });
 
 /** FIFO waiting requests share bounded work capacity without client registration. */
@@ -33,7 +34,7 @@ export class BrowserClaims {
       const entry = {
         active: true,
         state: "waiting",
-        take,
+        take: bind_telemetry(take),
         abandon,
         deadline: Date.now() + waitMs,
       };

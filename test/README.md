@@ -1,4 +1,11 @@
 
+`telemetry_load_fixture.mjs` is an explicit authenticated fixture executable for
+representative telemetry validation. It uses the configured remote tile source,
+an isolated writable cache, actual Production/Compute workers and the durable
+mesh inventory and sharing routes. It supports cache counters, checksum checks,
+CPU/RSS profiling and error-trace recovery without mounting benchmark routes in
+the running application.
+
 ## Dependency boundaries
 
 `mesh_validation_receipts.test.js` covers durable one-time source verification,

@@ -1,3 +1,4 @@
+import { telemetry_fetch as fetch } from "@fracto/sdk/utils/TelemetryFetch.js";
 const data_host = process.env.FRACTO_DATA_HOST || "127.0.0.1";
 import { internal_service_headers } from "@fracto/sdk/utils/ServiceAuthorization.js";
 const data_port = Number(process.env.FRACTO_DATA_PORT || 3002);

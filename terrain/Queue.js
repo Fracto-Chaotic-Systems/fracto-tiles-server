@@ -1,4 +1,8 @@
 import path from "node:path";
+import {
+  begin_activity,
+  telemetry_runtime,
+} from "@fracto/sdk/utils/TelemetryContext.js";
 import { Worker } from "node:worker_threads";
 import { randomUUID, createHash } from "node:crypto";
 import { MESH_DIRECTORY } from "@fracto/sdk/terrain/Paths.js";
@@ -41,6 +45,7 @@ export function create_mesh_job_queue({
     active = true;
     const job = queue.shift();
     job.status = "running";
+    job.telemetry.event("started");
     let worker,
       timer,
       finished = false,
@@ -64,6 +69,14 @@ export function create_mesh_job_queue({
           error = failure;
         }
         job.status = error ? "failed" : result.status;
+        if (error) job.telemetry.error(error);
+        job.telemetry.end(
+          error
+            ? "failed"
+            : result.status === "cancelled"
+              ? "canceled"
+              : "completed",
+        );
         if (error)
           job.error =
             error.code === "MESH_CAPACITY"
@@ -85,6 +98,7 @@ export function create_mesh_job_queue({
     try {
       const policyRevision = inventory_store?.levelPolicy?.state.revision;
       worker = create_worker({
+        telemetryContext: job.telemetry.context,
         plan: {
           ...job.plan,
           tiles: job.plan.tiles.map((tile) => ({
@@ -100,7 +114,10 @@ export function create_mesh_job_queue({
       });
       worker.on("message", (message) => {
         if (finished) return;
-        if (message.inventory_request) {
+        if (message.telemetryEvent) {
+          // The worker emits through this process's private spool and identity.
+          telemetry_runtime()?.relay(message.telemetryEvent);
+        } else if (message.inventory_request) {
           const request = message.inventory_request;
           const operation =
             request.action === "begin"
@@ -200,6 +217,7 @@ export function create_mesh_job_queue({
         jobs.delete(oldest.id);
       }
       const job = {
+        telemetry: begin_activity("mesh.queue", { phase: "queued" }),
         id: randomUUID(),
         identity,
         plan,
@@ -224,6 +242,7 @@ export function create_mesh_job_queue({
       const job = jobs.get(id);
       if (!job) return null;
       if (job.status === "queued") {
+        job.telemetry.end("canceled");
         queue.splice(queue.indexOf(job), 1);
         job.status = "cancelled";
         job.plan = { ...job.plan, tiles: [] };

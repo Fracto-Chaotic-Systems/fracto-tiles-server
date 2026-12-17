@@ -1,3 +1,4 @@
+import { telemetry_fetch as fetch } from "@fracto/sdk/utils/TelemetryFetch.js";
 import FractoIndexedTiles from "@fracto/sdk/FractoIndexedTiles.js";
 import {
   terrain_region,
