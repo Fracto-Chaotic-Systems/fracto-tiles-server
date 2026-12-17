@@ -42,11 +42,13 @@ export function mesh_principal(req, user, allowed, env = process.env) {
 
 const safe = (fn) => async (req, res) => {
   try {
-    const result = await fn(req, res.locals.meshPrincipal);
+    const result = await fn(req, res.locals.meshPrincipal, res);
+    if (res.destroyed) return;
     res.set("Cache-Control", "no-store");
     if (result == null) res.sendStatus(204);
     else res.json(result);
   } catch (e) {
+    if (res.destroyed) return;
     res
       .status(e.status || 503)
       .json({ error: e.status ? e.message : "Mesh operation failed" });
@@ -65,6 +67,35 @@ export function recovery_routes(production) {
     safe((req) => production.recovery.records.get(req.params.code)),
   );
   return router;
+}
+
+function claim_route(production, automate, allowed, env) {
+  return safe(async (req, user, res) => {
+    if (req.query.wait_ms === undefined)
+      return production.claim(user, automate);
+    const wait = req.query.wait_ms;
+    if (
+      typeof wait !== "string" ||
+      !/^[1-9][0-9]{0,4}$/.test(wait) ||
+      Number(wait) > 20000
+    )
+      throw Object.assign(Error("invalid_mesh_request"), { status: 400 });
+    const abort = new AbortController();
+    const close = () => abort.abort();
+    res.once("close", close);
+    if (res.destroyed) close();
+    try {
+      return await production.waitForClaim(user, automate, {
+        signal: abort.signal,
+        waitMs: Number(wait),
+        // Re-evaluate live lab policy before assigning a waiting request.
+        allowed: () =>
+          mesh_principal(req, res.locals.enabledUser, allowed, env) === user,
+      });
+    } finally {
+      res.off("close", close);
+    }
+  });
 }
 
 export function work_routes(production, allowed, env = process.env) {
@@ -89,10 +120,7 @@ export function work_routes(production, allowed, env = process.env) {
     express.json({ limit: "4kb" }),
     safe((req) => production.targets.change(req.body)),
   );
-  router.post(
-    "/automate",
-    safe((req, user) => production.claim(user, true)),
-  );
+  router.post("/automate", claim_route(production, true, allowed, env));
   for (const action of ["pause", "resume", "cancel"]) {
     router.post(
       "/jobs/:id/" + action,
@@ -103,10 +131,7 @@ export function work_routes(production, allowed, env = process.env) {
       ),
     );
   }
-  router.post(
-    "/claim",
-    safe((req, user) => production.claim(user)),
-  );
+  router.post("/claim", claim_route(production, false, allowed, env));
   router.get("/:token/source", (req, res) => {
     try {
       const { json } = production.check(

@@ -624,3 +624,11 @@ including after this server restarts with unchanged local membership/configurati
 New servers, uncommitted level changes and known conflicts stay paused. Mesh files
 publish locally without waiting for peer delivery; the durable outbox and later
 mesh synchronization fill remote gaps. An offline peer's levels stay reserved.
+
+Browser participation uses a fair queue rather than a configured client count.
+Additional browsers wait for available work and receive distinct leased tiles.
+The default pipeline allows eight tiles in flight; a configured positive
+`FRACTO_MESH_BROWSER_LIMIT` tunes work capacity, while zero keeps server-only work.
+More clients share that capacity without changing settings. Capacity handoff is
+prompt and disconnected waiters do not hold work. See terrain README for the
+bounded long-poll contract. Update matching root/SDK, tiles and UI revisions.

@@ -1,3 +1,8 @@
+import { BrowserClaims } from "../terrain/BrowserClaims.js";
+import {
+  setImmediate as nextTurn,
+  setTimeout as delay,
+} from "node:timers/promises";
 import { MeshReplication } from "../terrain/Replication.js";
 import { create_service_cors } from "@fracto/sdk/utils/Cors.js";
 import { create_terrain_cache_handlers } from "../terrain/Jobs.js";
@@ -1073,3 +1078,241 @@ test("offline ownership activation resumes a persisted level 13 job and publishe
     });
     assert.equal(replication.claim({ peer: "offline-peer" }).records.length, 0);
   }, true));
+
+test("more browsers than work capacity get FIFO turns without duplicate tiles or polling gaps", () =>
+  fixture(async (p) => {
+    p.browserLimit = 1;
+    p.enqueue(plan("01", "02", "03"));
+    const first = await p.claim("first");
+    const abort = new AbortController();
+    const second = p.waitForClaim("second", false, { signal: abort.signal });
+    const third = p.waitForClaim("third", false, { signal: abort.signal });
+    await nextTurn();
+    assert.equal(p.overview().workers.waiting, 2);
+    p.complete(p.check(first.token, "first"), "reused", {});
+    const next = await second;
+    const returning = p.waitForClaim("first", false, { signal: abort.signal });
+    assert.equal(await p.claim("impatient"), null);
+    p.complete(p.check(next.token, "second"), "reused", {});
+    const last = await third;
+    assert.equal(
+      new Set([first, next, last].map((t) => t.metadata.short_code)).size,
+      3,
+    );
+    abort.abort();
+    assert.equal(await returning, null);
+    assert.equal(p.browserClaims.entries.size, 0);
+  }));
+
+test("claim preparation does not block another browser and cancellation releases abandoned work", async () => {
+  let capacity = 2,
+    releaseFirst;
+  const queue = new BrowserClaims(() => capacity);
+  const abort = new AbortController(),
+    abandoned = [];
+  const first = queue.wait(
+    "first",
+    () => {
+      capacity--;
+      return new Promise((r) => {
+        releaseFirst = r;
+      });
+    },
+    { signal: abort.signal, abandon: (task) => abandoned.push(task.token) },
+  );
+  const second = queue.wait("second", () => {
+    capacity--;
+    return { token: "second" };
+  });
+  assert.equal((await second).token, "second");
+  abort.abort();
+  assert.equal(await first, null);
+  releaseFirst({ token: "first" });
+  await nextTurn();
+  assert.deepEqual(abandoned, ["first"]);
+  assert.equal(queue.entries.size, 0);
+});
+
+test("waiting requests are bounded, cancel cleanly and do not bypass live worker authorization", () =>
+  fixture(async (p) => {
+    p.browserLimit = 0;
+    const abort = new AbortController();
+    const pending = p.waitForClaim("waiting", false, { signal: abort.signal });
+    await assert.rejects(p.waitForClaim("waiting", false), /already waiting/);
+    abort.abort();
+    assert.equal(await pending, null);
+    assert.equal(p.browserClaims.entries.size, 0);
+    p.browserLimit = 1;
+    p.enqueue(plan("01"));
+    await assert.rejects(
+      p.waitForClaim("denied", false, { allowed: () => false }),
+      (e) => e.status === 403,
+    );
+    assert.equal(p.leases.size, 0);
+    const q = new BrowserClaims(() => 0, { backlog: 1 });
+    const stop = new AbortController();
+    const queued = q.wait("a", () => null, { signal: stop.signal });
+    await assert.rejects(
+      q.wait("b", () => null),
+      (e) => e.status === 429,
+    );
+    stop.abort();
+    await queued;
+  }));
+
+test("HTTP long-poll claim cancellation leaves no leases, while legacy requests stay immediate", () =>
+  fixture(async (p) => {
+    p.browserLimit = 1;
+    p.enqueue(plan("01", "02"));
+    const env = {
+      FRACTO_UI_ORIGIN: "http://lab.example",
+      FRACTO_AUTH_MODE: "none",
+      FRACTO_AUTH_REQUIRED: "false",
+      FRACTO_ADMIN_SYNC_LAB_BYPASS: "true",
+      FRACTO_MESH_LAB_BYPASS: "true",
+    };
+    const app = express();
+    app.use("/mesh-work", work_routes(p, new Set(), env));
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url =
+      "http://127.0.0.1:" + server.address().port + "/mesh-work/claim";
+    const headers = {
+      Origin: env.FRACTO_UI_ORIGIN,
+      "X-Fracto-Mesh-Client": randomUUID(),
+    };
+    const abort = new AbortController();
+    try {
+      assert.equal(
+        (await fetch(url + "?wait_ms=99999", { method: "POST", headers }))
+          .status,
+        400,
+      );
+      const first = await (
+        await fetch(url, { method: "POST", headers })
+      ).json();
+      const nextHeaders = { ...headers, "X-Fracto-Mesh-Client": randomUUID() };
+      const waiting = fetch(url + "?wait_ms=20000", {
+        method: "POST",
+        headers: nextHeaders,
+        signal: abort.signal,
+      });
+      const ended = waiting.catch(() => null);
+      for (let n = 0; n < 500 && !p.browserClaims.entries.size; n++)
+        await delay(10);
+      assert.equal(p.browserClaims.entries.size, 1);
+      abort.abort();
+      await ended;
+      for (let n = 0; n < 500 && p.browserClaims.entries.size; n++)
+        await delay(10);
+      assert.equal(p.browserClaims.entries.size, 0);
+      assert.equal(p.leases.size, 1);
+      p.release(first.token, "lab:" + headers["X-Fracto-Mesh-Client"]);
+    } finally {
+      abort.abort();
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }));
+
+test("twenty clients share two work lanes and each receives a distinct assigned-level tile", () =>
+  fixture(async (p) => {
+    p.browserLimit = 2;
+    const policy = (p.store.levelPolicy = new LevelPolicy(p.store));
+    assign(policy, [5]);
+    const codes = Array.from(
+      { length: 20 },
+      (_, n) => "00" + n.toString(4).padStart(3, "0"),
+    );
+    p.enqueue({ ...plan(...codes), level: 5 });
+    let peak = 0;
+    p.sync.read_tile = async () => {
+      peak = Math.max(peak, p.leases.size);
+      return source;
+    };
+    const seen = [];
+    await Promise.all(
+      codes.map(async (_, n) => {
+        const user = "browser-" + n;
+        const task = await p.waitForClaim(user, false);
+        assert.ok(task?.token);
+        seen.push(task.metadata.short_code);
+        p.complete(p.check(task.token, user), "reused", {});
+      }),
+    );
+    assert.equal(new Set(seen).size, 20);
+    assert.ok(seen.every((code) => code.length === 5));
+    assert.ok(peak <= 2);
+    assert.equal(p.browserClaims.entries.size, 0);
+  }));
+
+test("bounded HTTP waits preserve FIFO priority across reconnect without reserving work for absent clients", async () => {
+  let slots = 0;
+  const q = new BrowserClaims(() => slots);
+  const first = q.wait("first", () => ({ token: "first" }), { waitMs: 10 });
+  await delay(25);
+  assert.equal((await first).queued, true);
+  assert.equal(q.entries.get("first").state, "parked");
+  const abort = new AbortController();
+  const second = q.wait(
+    "second",
+    () => {
+      slots--;
+      return { token: "second" };
+    },
+    { signal: abort.signal },
+  );
+  const reconnected = q.wait("first", () => {
+    slots--;
+    return { token: "first" };
+  });
+  slots = 1;
+  q.wake(true);
+  assert.equal((await reconnected).token, "first");
+  assert.equal(q.waiting, 1);
+  slots = 1;
+  q.wake(true);
+  assert.equal((await second).token, "second");
+  assert.equal(q.entries.size, 0);
+});
+
+test(
+  "idle operator waiters cannot block an automation request that can discover new work",
+  { timeout: 10000 },
+  async () => {
+    const q = new BrowserClaims(() => 8);
+    const abort = new AbortController();
+    const waiting = Array.from({ length: 8 }, (_, n) =>
+      q.wait("operator-" + n, () => null, { signal: abort.signal }),
+    );
+    try {
+      assert.equal(
+        (await q.wait("automatic", () => ({ token: "new-batch" }))).token,
+        "new-batch",
+      );
+    } finally {
+      abort.abort();
+      await Promise.all(waiting);
+    }
+    assert.equal(q.entries.size, 0);
+  },
+);
+
+test("legacy automation can start a batch for queued operators without taking their turn", () =>
+  fixture(async (p) => {
+    p.browserLimit = 1;
+    p.targets.getLevel = indexed("01", "02");
+    const abort = new AbortController();
+    const waiting = p.waitForClaim("operator", false, { signal: abort.signal });
+    try {
+      await nextTurn();
+      assert.equal(await p.claim("legacy-controller", true), null);
+      const task = await waiting;
+      assert.ok(task?.token);
+      assert.equal(p.leases.size, 1);
+      p.release(task.token, "operator");
+    } finally {
+      abort.abort();
+      await waiting;
+    }
+  }));

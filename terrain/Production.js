@@ -1,3 +1,4 @@
+import { BrowserClaims } from "./BrowserClaims.js";
 import MeshFailures from "./MeshFailures.js";
 import MeshTargets from "./MeshTargets.js";
 import { randomUUID } from "node:crypto";
@@ -31,6 +32,13 @@ export class Production {
     this.db = this.store.journal.db;
     this.jobs = new SqliteCollection(this.db, "production-jobs");
     this.leases = new Map();
+    this.browserClaims = new BrowserClaims(() =>
+      Math.min(
+        this.browserLimit -
+          [...this.leases.values()].filter((l) => l.user !== "local").length,
+        8 - this.leases.size,
+      ),
+    );
     if (
       !Number.isSafeInteger(browserLimit) ||
       browserLimit < 0 ||
@@ -186,6 +194,7 @@ export class Production {
     this.localAt = this.now() + (this.browserLimit ? this.localDelay : 0);
     this.timer = setInterval(() => this.tick().catch(() => this.fail()), 250);
     this.timer.unref();
+    this.browserClaims.wake(true);
   }
   stop(status) {
     clearInterval(this.timer);
@@ -205,6 +214,7 @@ export class Production {
     j.status = status;
     this.save(j);
     this.active = null;
+    this.browserClaims.wake(true);
     if (
       status === "cancelled" ||
       (status === "failed" && j.processed < j.total)
@@ -267,6 +277,7 @@ export class Production {
         l.job.id,
         l.row.idx,
       );
+    this.browserClaims.wake(true);
   }
   complete(l, state, result) {
     const j = l.job;
@@ -301,12 +312,14 @@ export class Production {
     }
     if (j.target_id && this.targets.run) this.targets.run.processed++;
     this.leases.delete(l.token);
+    this.browserClaims.wake(true);
   }
 
   pause(id, paused) {
     const j = this.active;
     if (!j || j.id !== id || j.cancelling) reject("Job no longer active");
     j.paused = paused;
+    this.browserClaims.wake(true);
     this.save(j);
     return this.get(id);
   }
@@ -340,6 +353,11 @@ export class Production {
     }
     return {
       job,
+      workers: {
+        active: live.length,
+        waiting: this.browserClaims.waiting,
+        capacity: this.browserLimit,
+      },
       recovery: this.summary.counts,
       queue: this.targets.view(),
       rollout: {
@@ -358,7 +376,40 @@ export class Production {
         if (lease.user !== "local") this.retry(lease);
     });
   }
-  async claim(user, automate = false) {
+  waitForClaim(user, automate, options = {}) {
+    return this.browserClaims.wait(
+      user,
+      () => {
+        if (options.allowed && !options.allowed())
+          throw Object.assign(Error("worker access changed"), { status: 403 });
+        return this.claim(user, automate, true);
+      },
+      {
+        ...options,
+        abandon: (task) => {
+          const lease = this.leases.get(task.token);
+          if (lease?.user === user && !lease.committing)
+            this.retry(lease, "client_disconnected");
+        },
+      },
+    );
+  }
+  async claim(user, automate = false, scheduled = false) {
+    // Immediate legacy requests cannot jump ahead of waiting browsers.
+    if (user !== "local" && !scheduled && this.browserClaims.activeRequests) {
+      // Legacy controllers may discover a batch for waiting operators, but the
+      // queued clients keep priority for its leases.
+      if (
+        automate &&
+        this.browserLimit &&
+        !this.browserPrefix &&
+        !this.active
+      ) {
+        await this.targets.discover();
+        this.browserClaims.wake(true);
+      }
+      return null;
+    }
     if (
       user !== "local" &&
       [...this.leases.values()].filter((l) => l.user !== "local").length >=

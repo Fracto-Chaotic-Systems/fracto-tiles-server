@@ -345,3 +345,24 @@ group, membership revision and peer configuration still match durable state. It
 cannot bypass pending operations/membership or recorded safety holds. `hold`
 persists detected conflicts until full valid reconciliation clears them. The
 level handler resumes persisted production jobs after either recovery path.
+
+`BrowserClaims.js` schedules waiting browsers in arrival order. POST
+`/mesh-work/{claim,automate}?wait_ms=20000` waits for capacity rather than making
+clients race through repeated empty polls. The normal lease/source/result contract
+is unchanged. A successful reply contains the assigned task; a bounded wait may
+return `{queued:true,retry_after_ms:100}`. The per-document worker ID preserves
+queue priority for 30 seconds across these HTTP waits. Absent requests reserve no
+tile, paused/disconnected requests cancel, and abandoned source preparations are
+released. Immediate calls without `wait_ms` remain supported and do not jump an
+attached queue. Invalid wait parameters return400; duplicate/full waits return429.
+
+The default is eight browser tiles in flight, within the existing eight-total-lease
+bound. `FRACTO_MESH_BROWSER_LIMIT` remains an optional0–8 work-capacity control;
+it does not limit how many browsers can participate. Zero disables browser work.
+The bounded HTTP backlog holds256 requests/tickets and asks excess callers to
+retry. Source preparation can overlap, while validation/publication retain their
+existing integrity and concurrency controls. Public `workers` reports aggregate
+`active`, `waiting` and `capacity` counts only. No new account or client enrollment
+is required, and level ownership/overlap checks remain in force.
+
+HTTP duration metrics include intentional long-poll waiting; they are not CPU/build timings. Manual waiters cannot block automatic batch discovery, and legacy controllers can still discover work while queued clients retain lease priority.

@@ -25,3 +25,8 @@ and file checksum verification for the two-server replication benchmark.
 The level fixture now reopens actual SQLite files, including private membership state, and deletes only its uniquely created OS temporary directory on exit. The membership rollback test injects a SQLite failure and verifies identity/configuration stay atomic, completion requires all receipts, and credentials survive a real disk reopen.
 
 Offline continuity tests restore only committed unchanged ownership, retain conflict holds across disk restart, block unfinished transitions and resume a persisted level-13 job. That job publishes two mesh files while delivery fails; the durable outbox then acknowledges both after simulated peer recovery.
+
+Fair-admission tests run twenty clients through two work lanes, verify unique
+assigned-level tiles and FIFO turns, retain priority across bounded HTTP waits,
+overlap source preparation, and clean up cancellations, abandoned work and
+backlog overload. Legacy immediate requests remain supported.

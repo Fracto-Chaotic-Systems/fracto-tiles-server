@@ -102,7 +102,7 @@ const production =
         }),
         {
            getLevel: level => FractoIndexedTiles.get_set_level('indexed',level),
-           browserLimit: Number(process.env.FRACTO_MESH_BROWSER_LIMIT ?? 1),
+           browserLimit: Number(process.env.FRACTO_MESH_BROWSER_LIMIT ?? 8),
            browserPrefix: process.env.FRACTO_MESH_BROWSER_PREFIX || '',
         },
       )
