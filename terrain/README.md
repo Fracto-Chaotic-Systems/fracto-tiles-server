@@ -382,3 +382,10 @@ existing integrity and concurrency controls. Public `workers` reports aggregate
 is required, and level ownership/overlap checks remain in force.
 
 HTTP duration metrics include intentional long-poll waiting; they are not CPU/build timings. Manual waiters cannot block automatic batch discovery, and legacy controllers can still discover work while queued clients retain lease priority.
+
+Telemetry profiling is demand-gated: three admitted viewers per server, fixed
+60-second memory history, and no capture while all views are closed. Hidden,
+inactive and paused UI views close immediately; overview/trace handoff keeps one
+viewer identity. Private short leases and worker shared flags stop stale capture;
+late records from older windows cannot appear as current activity. Readiness and
+incomplete trace boundaries remain explicit. See root ADR-0019/runtime docs.

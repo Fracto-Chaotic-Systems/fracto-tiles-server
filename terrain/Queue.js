@@ -99,6 +99,7 @@ export function create_mesh_job_queue({
       const policyRevision = inventory_store?.levelPolicy?.state.revision;
       worker = create_worker({
         telemetryContext: job.telemetry.context,
+        telemetryObservation: telemetry_runtime()?.workerObservation || null,
         plan: {
           ...job.plan,
           tiles: job.plan.tiles.map((tile) => ({
