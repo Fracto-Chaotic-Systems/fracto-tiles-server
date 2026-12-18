@@ -1,9 +1,22 @@
+import { create_window_reader } from "@fracto/sdk/terrain/Window.js";
+import {
+  window_source_json,
+  WINDOW_WORK_VERSION,
+} from "@fracto/sdk/terrain/WindowWork.js";
+import {
+  window_fields,
+  same_window,
+} from "@fracto/sdk/terrain/Dependencies.js";
+import { decode_terrain_bytes_v2 } from "@fracto/sdk/terrain/MeshV2.js";
+import { gunzipSync } from "node:zlib";
 import { BrowserClaims } from "./BrowserClaims.js";
 import {
   begin_activity,
   trace_methods,
   telemetry_context,
 } from "@fracto/sdk/utils/TelemetryContext.js";
+import MeshMigration from "./MeshMigration.js";
+import MeshRepairs from "./MeshRepairs.js";
 import MeshFailures from "./MeshFailures.js";
 import MeshTargets from "./MeshTargets.js";
 import { randomUUID } from "node:crypto";
@@ -15,7 +28,8 @@ import {
   decode_terrain_mesh,
   write_terrain_manifest,
 } from "@fracto/sdk/terrain/Cache.js";
-import { LegacyRecovery, digest, publish, reject } from "./LegacyRecovery.js";
+import { LegacyRecovery } from "./LegacyRecovery.js";
+import { digest, publish, reject } from "./Publication.js";
 import { MAX_MESH_BYTES } from "./Sync.js";
 
 export class Production {
@@ -30,7 +44,6 @@ export class Production {
       browserPrefix = "",
     } = {},
   ) {
-    this.recovery = new LegacyRecovery(sync);
     this.sync = sync;
     this.store = sync.store;
     this.ns = this.store.inventory.namespace;
@@ -61,6 +74,11 @@ export class Production {
  result TEXT,token TEXT,principal TEXT,PRIMARY KEY(job,idx),UNIQUE(job,code));
  CREATE INDEX IF NOT EXISTS production_pending ON production_tiles(job,state,idx);
  CREATE UNIQUE INDEX IF NOT EXISTS production_tokens ON production_tiles(token) WHERE token IS NOT NULL;`);
+    if (this.store.inventory.windowed) {
+      this.repairs = new MeshRepairs(this);
+      if (!this.store.migration_retired)
+        this.migration = new MeshMigration(this);
+    } else this.recovery = new LegacyRecovery(sync);
     this.failures = new MeshFailures(this);
     trace_methods(this, { claim: "mesh.claim", submit: "mesh.receive" });
     this.resumePolicy();
@@ -121,13 +139,25 @@ export class Production {
     const j = this.jobs.get(id);
     if (!j) return null;
     const { plan, telemetry_context: _traceContext, ...info } = j;
+    if (this.repairs)
+      info.boundary_policy = this.store.inventory.profile.boundary_policy;
     return info;
   }
   busy() {
-    return !!this.active;
+    return Boolean(this.active || this.migration?.running);
+  }
+  eligible(code) {
+    return this.repairs
+      ? this.repairs.eligible(code)
+      : this.recovery.eligible(code);
   }
   enqueue(plan) {
-    if (this.active || this.store.sync_owner || this.store.journal.pending.size)
+    if (
+      this.busy() ||
+      this.store.sync_owner ||
+      this.store.paged_sync_owner ||
+      this.store.journal.pending.size
+    )
       reject("mesh production busy");
     this.store.levelPolicy?.require(plan.level);
     const { tiles, ...header } = plan;
@@ -166,10 +196,10 @@ export class Production {
     try {
       tiles.forEach((tile, i) => {
         const allowed =
-          !this.store.inventory.has(tile.short_code) ||
+          (!this.repairs && !this.store.inventory.has(tile.short_code)) ||
           (header.failure_retry &&
             this.store.inventory.has_ready(tile.short_code)) ||
-          this.recovery.eligible(tile.short_code);
+          this.eligible(tile.short_code);
         if (!allowed) {
           this.failures.record(
             j,
@@ -204,7 +234,9 @@ export class Production {
       this.active?.telemetry_context,
     );
     this.telemetryJob.event("started");
-    this.localAt = this.now() + (this.browserLimit ? this.localDelay : 0);
+    this.localAt =
+      this.now() +
+      (this.browserLimit && !this.active.plan.repair ? this.localDelay : 0);
     this.timer = setInterval(
       () =>
         this.telemetryJob
@@ -234,8 +266,12 @@ export class Production {
     if (j.target_id && ["failed", "cancelled"].includes(status))
       this.targets.reset();
     if (
-      j.target_id &&
-      ["failed", "cancelled"].includes(status) &&
+      ((j.target_id &&
+        ["failed", "cancelled"].includes(status) &&
+        !(status === "failed" && j.deferred === j.total)) ||
+        (j.plan.repair &&
+          (status === "cancelled" ||
+            (status === "failed" && j.processed < j.total)))) &&
       !this.targets.config.paused
     )
       this.targets.change({
@@ -271,7 +307,7 @@ export class Production {
     }
     return this.get(id);
   }
-  check(token, user) {
+  check(token, user, ownIntent) {
     const l = this.leases.get(token);
     if (
       !l ||
@@ -289,6 +325,19 @@ export class Production {
       l.policy_revision !== this.store.levelPolicy.state.revision
     )
       reject("inactive attempt");
+    if (
+      (l.job.plan.repair || (this.repairs && l.expected)) &&
+      (l.job.paused || this.repairs.blocked(ownIntent))
+    )
+      reject("repair paused");
+    if (l.window) {
+      try {
+        this.store.assert_window(l.row.code, l.metadata);
+      } catch (error) {
+        if (!l.committing) this.retry(l, "source_changed");
+        throw error;
+      }
+    }
     return l;
   }
   release(token, user) {
@@ -305,7 +354,13 @@ export class Production {
     l.telemetry?.end("failed");
     l.job.retries = (l.job.retries || 0) + 1;
     this.save(l.job);
-    if (l.row.attempts >= 2 && l.user === "local")
+    if (
+      this.repairs &&
+      l.expected &&
+      ["source_missing", "source_read", "publish_failed"].includes(diagnostic)
+    )
+      this.complete(l, "failed", { reason: "repair_blocked", diagnostic });
+    else if (l.row.attempts >= 2 && l.user === "local")
       this.complete(l, "failed", { reason: "attempts_exhausted", diagnostic });
     else
       this.run(
@@ -328,6 +383,11 @@ export class Production {
         j.id,
         l.row.idx,
       );
+      if (
+        state === "failed" &&
+        this.repairs?.defer(l.row.code, result.diagnostic || "build_failed")
+      )
+        j.deferred = (j.deferred || 0) + 1;
       this.failures.record(
         j,
         { ...l.row, attempts: l.row.attempts + 1 },
@@ -338,8 +398,10 @@ export class Production {
       j[state]++;
       if (state === "created") j.bytes = (j.bytes || 0) + result.bytes;
       j.short_code = l.row.code;
-      if (state === "created" || state === "reused")
+      if (state === "created" || state === "reused") {
         j.preview_short_code = l.row.code;
+        if (this.repairs) j.preview_sha256 = result.sha256;
+      }
       this.save(j);
       this.db.exec("COMMIT");
     } catch (e) {
@@ -384,17 +446,6 @@ export class Production {
             (j.created * 60000) / Math.max(1000, this.now() - j.started_at),
         }
       : null;
-    if (!this.summary || this.now() - this.summary.time >= 15000) {
-      const rows = this.db
-        .prepare(
-          "SELECT json_extract(value,'$.state') AS state,count(*) AS n FROM inventory_values WHERE collection=? GROUP BY state",
-        )
-        .all("legacy-" + this.ns);
-      this.summary = {
-        time: this.now(),
-        counts: Object.fromEntries(rows.map((r) => [r.state, r.n])),
-      };
-    }
     return {
       job,
       workers: {
@@ -402,7 +453,9 @@ export class Production {
         waiting: this.browserClaims.waiting,
         capacity: this.browserLimit,
       },
-      recovery: this.summary.counts,
+      ...(this.repairs
+        ? { repairs: this.repairs.view() }
+        : { recovery: this.recovery.overview(this.now()) }),
       queue: this.targets.view(),
       rollout: {
         browserLimit: this.browserLimit,
@@ -438,6 +491,42 @@ export class Production {
       },
     );
   }
+  async prepareWindow(l) {
+    const index = this.store.window_index;
+    if (this.readerIndex !== index) {
+      this.readerIndex = index;
+      this.readWindow = create_window_reader({
+        source_generation: this.store.source_identity.source_generation,
+        has: (code) => index.has(code),
+        read_tile: (code) => this.sync.read_tile(code),
+        retain_json: true,
+      });
+    }
+    const started = performance.now();
+    l.window = await l.telemetry.run(() => this.readWindow(l.row.code));
+    l.metadata = l.window.metadata;
+    l.sha = l.metadata.source_sha256;
+    if (l.user !== "local") l.json = window_source_json(l.window);
+    this.check(l.token, l.user);
+    l.telemetry.event("started", {
+      reason: "lease_prepared",
+      bytes: l.json?.length ?? 0,
+    });
+    return {
+      token: l.token,
+      job_id: l.job.id,
+      scope: l.job.plan.region.scope,
+      metadata: structuredClone(l.metadata),
+      profile: this.store.inventory.profile,
+      work_version: WINDOW_WORK_VERSION,
+      source_sha256: l.sha,
+      ...window_fields(l.metadata),
+      expires: l.until,
+      source_url: "/mesh-work/" + l.token + "/source",
+      source_bytes: l.json ? Buffer.byteLength(l.json) : 0,
+      prepare_ms: performance.now() - started,
+    };
+  }
   async claim(user, automate = false, scheduled = false) {
     // Immediate legacy requests cannot jump ahead of waiting browsers.
     if (user !== "local" && !scheduled && this.browserClaims.activeRequests) {
@@ -463,7 +552,14 @@ export class Production {
     if (automate && this.browserPrefix && !this.active) return null;
     if (automate && !this.active) await this.targets.discover();
     const j = this.active;
-    if (!j || j.paused || j.cancelling || this.leases.size >= 8) return null;
+    if (
+      !j ||
+      j.paused ||
+      j.cancelling ||
+      this.leases.size >= 8 ||
+      (j.plan.repair && this.repairs.blocked())
+    )
+      return null;
     this.store.levelPolicy?.require(j.level);
     if ([...this.leases.values()].some((l) => l.user === user))
       reject("worker already active", 429);
@@ -515,15 +611,33 @@ export class Production {
           await this.sync.filename(code),
         );
         this.check(token, user);
-        if (digest(bytes) !== existing.sha256) reject("inventory changed");
-        this.complete(l, "reused", this.describe(code, bytes));
+        const current = this.store.inventory.get(code);
+        if (
+          current?.status !== "ready" ||
+          current.sha256 !== existing.sha256 ||
+          digest(bytes) !== existing.sha256
+        )
+          reject("inventory changed");
+        const result = await this.describe(code, bytes);
+        this.check(token, user);
+        if (
+          this.store.inventory.get(code)?.status !== "ready" ||
+          this.store.inventory.get(code)?.sha256 !== result.sha256
+        )
+          reject("inventory changed");
+        this.complete(l, "reused", result);
         return null;
       }
-      if (!this.recovery.eligible(code)) {
+      if (j.plan.repair && existing?.sha256 !== tile.expected_sha256) {
+        this.complete(l, "failed", { diagnostic: "publish_failed" });
+        return null;
+      }
+      if (!this.eligible(code)) {
         this.complete(l, "held", {});
         return null;
       }
       l.expected = existing?.sha256;
+      if (this.store.inventory.windowed) return await this.prepareWindow(l);
       const source = await l.telemetry.run(() => this.sync.read_tile(code));
       this.check(token, user);
       if (!source) throw Error("source unavailable");
@@ -551,13 +665,20 @@ export class Production {
       if (this.leases.get(token) === l)
         this.retry(
           l,
-          e.message === "source unavailable" ? "source_missing" : "source_read",
+          e.message === "source unavailable" ||
+            e.message?.startsWith("Indexed terrain source unavailable")
+            ? "source_missing"
+            : "source_read",
         );
       throw e;
     }
   }
-  describe(code, bytes) {
-    const { metadata: m, raw_bytes } = decode_terrain_mesh(bytes, false);
+  async describe(code, bytes) {
+    const { metadata: m, raw_bytes } = this.store.inventory.windowed
+      ? await decode_terrain_bytes_v2(
+          gunzipSync(bytes, { maxOutputLength: MAX_MESH_BYTES }),
+        )
+      : decode_terrain_mesh(bytes, false);
     return {
       file: mesh_relative_path(code, this.store.layout),
       sha256: digest(bytes),
@@ -566,6 +687,7 @@ export class Production {
       vertex_count: m.vertex_count,
       triangle_count: m.triangle_count,
       source_sha256: m.source_sha256,
+      ...window_fields(m),
     };
   }
   async submit(token, user, bytes) {
@@ -580,16 +702,33 @@ export class Production {
       const saved = JSON.parse(previous.result);
       const record = this.store.inventory.get(previous.code);
       if (
-        saved.sha256 !== digest(bytes) ||
+        (saved.submitted_sha256 ?? saved.sha256) !== digest(bytes) ||
+        !same_window(saved, record) ||
         record?.status !== "ready" ||
         record.sha256 !== saved.sha256
       )
         reject("conflicting retry");
+      if (this.repairs) {
+        const actual = await this.sync
+          .read_bytes(await this.sync.filename(previous.code))
+          .catch((error) => {
+            if (error.code === "ENOENT") reject("conflicting retry");
+            throw error;
+          });
+        if (digest(actual) !== saved.sha256) reject("conflicting retry");
+      }
       if (!this.store.is_validated(previous.code, saved.sha256))
         await this.store.observe(previous.code, {
           force: true,
           validated_sha256: saved.sha256,
         });
+      const latest = this.store.inventory.get(previous.code);
+      if (
+        latest?.status !== "ready" ||
+        latest.sha256 !== saved.sha256 ||
+        !same_window(latest, saved)
+      )
+        reject("conflicting retry");
       return saved;
     }
     const l = this.check(token, user);
@@ -598,7 +737,29 @@ export class Production {
     l.telemetry?.event("result_received", { bytes: bytes.length });
     try {
       let result;
-      if (user === "local") result = this.describe(l.row.code, bytes);
+      if (l.window) {
+        const submitted_sha256 = digest(bytes),
+          submitted_bytes = bytes.length;
+        const verified =
+          user === "local" && l.localBuild?.compressed === bytes
+            ? l.localBuild
+            : await l.telemetry.run(() =>
+                compute_mesh({ operation: "verify", window: l.window, bytes }),
+              );
+        if (!verified || !same_window(verified, l.metadata))
+          reject("mesh validation failed", 422);
+        const { compressed, ...stats } = verified;
+        bytes = Buffer.from(compressed);
+        result = {
+          ...stats,
+          submitted_sha256,
+          submitted_bytes,
+          file: mesh_relative_path(l.row.code, this.store.layout),
+          sha256: digest(bytes),
+          bytes: bytes.length,
+        };
+      } else if (user === "local")
+        result = await this.describe(l.row.code, bytes);
       else {
         const verified = await l.telemetry.run(() =>
           compute_mesh({
@@ -618,18 +779,27 @@ export class Production {
       }
       return await this.store.enqueue(async () => {
         await l.telemetry.run(() =>
-          publish(this.sync, l.row.code, bytes, l.expected, () => {
-            this.check(token, user);
-            if (!this.recovery.eligible(l.row.code)) reject("mesh changed");
-            this.run(
-              "UPDATE production_tiles SET token=?,principal=?,result=? WHERE job=? AND idx=?",
-              token,
-              user,
-              JSON.stringify(result),
-              l.job.id,
-              l.row.idx,
-            );
-          }),
+          publish(
+            this.sync,
+            l.row.code,
+            bytes,
+            l.expected,
+            () => {
+              this.check(token, user);
+              if (!this.eligible(l.row.code)) reject("mesh changed");
+              this.run(
+                "UPDATE production_tiles SET token=?,principal=?,result=? WHERE job=? AND idx=?",
+                token,
+                user,
+                JSON.stringify(result),
+                l.job.id,
+                l.row.idx,
+              );
+            },
+            true,
+            l.window?.metadata,
+            l.window ? () => this.check(token, user, l.row.code) : undefined,
+          ),
         );
         this.complete(l, "created", result);
         return result;
@@ -639,7 +809,13 @@ export class Production {
         l.committing = false;
       } else if (e.code === "MESH_CAPACITY" || this.store.journal.failure)
         this.fail();
-      else this.retry(l, "publish_failed");
+      else
+        this.retry(
+          l,
+          e.message === "mesh_window_mismatch"
+            ? "source_changed"
+            : "publish_failed",
+        );
       throw e;
     }
   }
@@ -656,16 +832,19 @@ export class Production {
         for (const row of this.db
           .prepare("SELECT * FROM production_tiles WHERE job=? ORDER BY idx")
           .iterate(j.id)) {
-          if (["created", "reused"].includes(row.state))
-            completed.push({
-              ...JSON.parse(row.tile),
-              ...JSON.parse(row.result),
-            });
-          else
+          if (["created", "reused"].includes(row.state)) {
+            const tile = JSON.parse(row.tile);
+            delete tile.expected_sha256;
+            completed.push({ ...tile, ...JSON.parse(row.result) });
+          } else
             failed_tiles.push({
               short_code: row.code,
               reason:
-                row.state === "held" ? "legacy_review" : "mesh_build_failed",
+                row.state === "held"
+                  ? this.repairs
+                    ? "repair_held"
+                    : "legacy_review"
+                  : "mesh_build_failed",
             });
         }
         j.result = await write_terrain_manifest({
@@ -684,6 +863,18 @@ export class Production {
           const task = await this.claim("local");
           if (task) {
             const l = this.check(task.token, "local");
+            if (l.window) {
+              const built = await compute_mesh({
+                operation: "build",
+                window: l.window,
+              });
+              l.localBuild = {
+                ...built,
+                compressed: Buffer.from(built.compressed),
+              };
+              await this.submit(task.token, "local", l.localBuild.compressed);
+              return;
+            }
             const compressed = Buffer.from(
               await compute_mesh({
                 operation: "build",

@@ -11,7 +11,7 @@ import {
 } from "@fracto/sdk/terrain/Cache.js";
 import { MeshFileSync } from "../terrain/Sync.js";
 import { MeshReplication } from "../terrain/Replication.js";
-import { digest } from "../terrain/LegacyRecovery.js";
+import { digest } from "../terrain/Publication.js";
 import { source } from "./mesh_lifecycle_helpers.js";
 
 const identity = { source_generation: "replication-tests" };

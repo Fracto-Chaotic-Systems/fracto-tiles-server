@@ -87,13 +87,16 @@ export function create_terrain_cache_handlers({
             plan.tiles.some(
               (t) =>
                 !inventory_store.inventory.has_ready(t.short_code) &&
-                (inventory_store.inventory.has(t.short_code) ||
-                  !production.recovery.eligible(t.short_code)),
+                ((!production.repairs &&
+                  inventory_store.inventory.has(t.short_code)) ||
+                  !production.eligible(t.short_code)),
             ))
         )
-          return res
-            .status(409)
-            .json({ error: "Mesh production or legacy review pending" });
+          return res.status(409).json({
+            error: production.repairs
+              ? "Mesh production or repair pending"
+              : "Mesh production or legacy review pending",
+          });
         return res.status(202).json({ job: queue.enqueue(plan) });
       } catch (error) {
         return failure(res, error);

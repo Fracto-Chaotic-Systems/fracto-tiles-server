@@ -1,5 +1,6 @@
 import { Reconciliation } from "./Reconciliation.js";
 import { ReplicationSettings } from "./ReplicationSettings.js";
+import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
 import { randomUUID } from "node:crypto";
 import {
   MESH_BATCH_BYTES,
@@ -81,6 +82,7 @@ export class ReplicationQueue {
         if (bytes + r.compressed_bytes > MESH_BATCH_BYTES) break;
         bytes += r.compressed_bytes;
         records.push({
+          ...window_fields(r),
           short_code: code,
           status: "ready",
           bytes: r.compressed_bytes,

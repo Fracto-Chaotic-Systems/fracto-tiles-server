@@ -10,7 +10,8 @@ import {
   mesh_relative_path,
 } from "@fracto/sdk/terrain/Paths.js";
 import { MeshFileSync } from "../terrain/Sync.js";
-import { LegacyRecovery, digest } from "../terrain/LegacyRecovery.js";
+import { LegacyRecovery } from "../terrain/LegacyRecovery.js";
+import { digest } from "../terrain/Publication.js";
 const codes = [...new Set(process.argv.slice(2))];
 if (!codes.length || codes.length > 32)
   throw Error("Supply 1-32 legacy short codes");

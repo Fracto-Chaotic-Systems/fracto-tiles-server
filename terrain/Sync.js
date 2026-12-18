@@ -1,3 +1,8 @@
+import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
+import {
+  WINDOW_SYNC_VERSION,
+  check_mesh_record,
+} from "@fracto/sdk/terrain/SyncProtocol.js";
 import express from "express";
 import {
   trace_methods,
@@ -20,9 +25,13 @@ import {
 import { decode_terrain_mesh } from "@fracto/sdk/terrain/Cache.js";
 import { durable_replace } from "@fracto/sdk/terrain/DurableFile.js";
 import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Profile.js";
-import { validate_mesh_envelope } from "@fracto/sdk/terrain/Validation.js";
+import {
+  validate_mesh_envelope,
+  validate_window_mesh,
+} from "@fracto/sdk/terrain/Validation.js";
 import {
   MESH_PEER_VALIDATION,
+  WINDOW_PEER_VALIDATION,
   mesh_validation_receipt,
   matches_peer_validation,
 } from "@fracto/sdk/terrain/PeerValidation.js";
@@ -68,6 +77,8 @@ export class MeshFileSync {
       protocol_version,
       publish_file,
     });
+    if (inventory_store.inventory?.windowed)
+      this.protocol_version = WINDOW_SYNC_VERSION;
     this.sessions = new Map();
     trace_methods(this, {
       validate: "mesh.validate",
@@ -216,13 +227,15 @@ export class MeshFileSync {
           sha256: record.sha256,
           bytes: record.compressed_bytes,
           status: record.status,
+          ...window_fields(record),
         };
       })
       .sort((a, b) => a.short_code.localeCompare(b.short_code));
     if (records.length > 500000) throw fail("mesh_catalog_limit", 413);
     const catalog = {
       ...this.identity(),
-      version: 2,
+      version:
+        this.protocol_version === WINDOW_SYNC_VERSION ? WINDOW_SYNC_VERSION : 2,
       validation,
       records,
     };
@@ -237,13 +250,15 @@ export class MeshFileSync {
       version: this.protocol_version,
       namespace: this.store.inventory.namespace,
       source_generation: this.store.journal.source_identity?.source_generation,
-      profile: TERRAIN_MESH_PROFILE,
-      ...(this.protocol_version === 3
+      profile: this.store.inventory.profile ?? TERRAIN_MESH_PROFILE,
+      ...(this.protocol_version >= 3
         ? {
             catalog_modes: ["metadata-v1"],
             transfer_modes: [
               "batch-v1",
-              MESH_PEER_VALIDATION,
+              this.protocol_version === WINDOW_SYNC_VERSION
+                ? WINDOW_PEER_VALIDATION
+                : MESH_PEER_VALIDATION,
               "group-commit-v1",
             ],
           }
@@ -298,9 +313,21 @@ export class MeshFileSync {
     if (data.length > MAX_MESH_BYTES) throw fail("mesh_file_limit", 413);
     if (sha(data) !== expected.sha256 || data.length !== expected.bytes)
       throw fail("mesh_checksum_mismatch", 422);
+    if (this.store.inventory.windowed) {
+      check_mesh_record(expected, WINDOW_SYNC_VERSION);
+      if (expected.short_code !== code || expected.status !== "ready")
+        throw fail("mesh_source_mismatch");
+      return validate_window_mesh(data, code, this.store, {
+        record: expected,
+        read_tile: this.read_tile,
+        trusted:
+          this.store.is_validated(code, expected.sha256) ||
+          matches_peer_validation(validation, code, expected, this.identity()),
+      });
+    }
     if (this.store.is_validated(code, expected.sha256)) return;
     if (
-      this.protocol_version === 3 &&
+      this.protocol_version >= 3 &&
       matches_peer_validation(validation, code, expected, this.identity())
     ) {
       validate_mesh_envelope(data, code, this.store.journal.source_identity);
@@ -332,11 +359,25 @@ export class MeshFileSync {
     }
     return {
       data: bytes.toString("base64"),
-      ...(this.protocol_version === 3 &&
+      ...(this.protocol_version >= 3 &&
       this.store.is_validated(code, record.sha256)
         ? { validation: mesh_validation_receipt(code, record, this.identity()) }
         : {}),
     };
+  }
+  // The caller holds the inventory queue. A matching optimistic token is
+  // insufficient authority to overwrite a different ready v2 mesh.
+  check_destination(code, current, record) {
+    if (!this.store.inventory.windowed) return;
+    if (this.store.journal.pending.has(code))
+      throw fail("mesh_snapshot_changed");
+    const row = this.store.inventory.get(code);
+    if (
+      row?.status === "ready" &&
+      row.sha256 !== record.sha256 &&
+      current !== null
+    )
+      throw fail("mesh_snapshot_changed");
   }
   async write(code, { data, record, expected, validation }) {
     const timing = {},
@@ -360,11 +401,12 @@ export class MeshFileSync {
       throw fail("mesh_file_limit", 413);
     const bytes = Buffer.from(data, "base64");
     if (bytes.toString("base64") !== data) throw fail("invalid_mesh_file", 422);
-    await timed("validation_ms", () =>
+    const verified = await timed("validation_ms", () =>
       this.validate(code, bytes, record, validation),
     );
     const queued = performance.now();
     return this.store.enqueue(async () => {
+      this.store.assert_window(code, record);
       timing.queue_ms = performance.now() - queued;
       const preconditions = performance.now();
       const filename = await this.filename(code, true);
@@ -375,6 +417,9 @@ export class MeshFileSync {
         if (error.code !== "ENOENT") throw error;
       }
       timing.preconditions_ms = performance.now() - preconditions;
+      this.check_destination(code, current, record);
+      if (this.store.inventory.windowed)
+        await this.store.pin_sources(verified.metadata);
       if (current === record.sha256) {
         await this.store.observe_file(code, true, true);
         await this.store.confirm_validation_file(code, record.sha256);
@@ -388,7 +433,7 @@ export class MeshFileSync {
       if (current !== null && !this.store.inventory.has_ready(code))
         await preserve_original(this, filename, current);
       await timed("intent_ms", () =>
-        this.store.journal.append({ type: "begin", short_code: code }),
+        this.store.journal.append(this.store.intent(code, record)),
       );
       try {
         await timed("publication_ms", () =>

@@ -8,28 +8,31 @@ export function create_mesh_handler(options = {}) {
     if (!/^[0-3]{2,34}$/.test(req.params.short_code || ""))
       return res.status(400).json({ error: "Invalid mesh short code" });
     try {
-      const { compressed, metadata } = await read_mesh_file(
-        req.params.short_code,
-        {
-          ...storage_options,
-          include_attributes: false,
-        },
-      );
+      const { compressed } = await read_mesh_file(req.params.short_code, {
+        ...storage_options,
+        ...(inventory_store && {
+          inventory: inventory_store.inventory,
+          source_identity:
+            inventory_store.source_identity ?? storage_options.source_identity,
+        }),
+        include_attributes: false,
+      });
       // A validated read of the exact indexed bytes needs no writer queue slot.
       // Changed, missing or invalid files still go through normal observation.
+      const sha = createHash("sha256").update(compressed).digest("hex");
       const record = inventory_store?.inventory?.get?.(req.params.short_code);
-      if (
-        record?.status !== "ready" ||
-        record.sha256 !== createHash("sha256").update(compressed).digest("hex")
-      )
+      if (record?.status !== "ready" || record.sha256 !== sha)
         await inventory_store?.observe(req.params.short_code);
+      const current = inventory_store?.inventory.get(req.params.short_code);
+      if (
+        inventory_store &&
+        (current?.status !== "ready" || current.sha256 !== sha)
+      )
+        return res.status(409).json({ error: "Mesh requires rebuilding" });
       res.setHeader("Content-Type", "application/gzip");
       // The gzip file is the binary asset, not HTTP content encoding.
       res.setHeader("Cache-Control", "no-cache");
-      res.setHeader(
-        "ETag",
-        `"${metadata.namespace}-${metadata.source_sha256}"`,
-      );
+      res.setHeader("ETag", `"${sha}"`);
       return res.send(compressed);
     } catch (error) {
       try {

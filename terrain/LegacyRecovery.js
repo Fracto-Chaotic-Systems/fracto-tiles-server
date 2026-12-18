@@ -1,84 +1,10 @@
-import { MESH_VALIDATION_VERSION } from "@fracto/sdk/terrain/InventoryJournal.js";
-import { trace_activity } from "@fracto/sdk/utils/TelemetryContext.js";
-import { createHash } from "node:crypto";
-import { durable_replace } from "@fracto/sdk/terrain/DurableFile.js";
 import { compute_mesh } from "./Compute.js";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
-import { preserve_original } from "./SharingValidation.js";
-
-export const digest = (data) => createHash("sha256").update(data).digest("hex");
-export const reject = (message, status = 409) => {
-  throw Object.assign(Error(message), { status });
-};
-
-// Called only under the single inventory owner's queue.
-export async function publish(
-  sync,
-  code,
-  bytes,
-  expected,
-  guard,
-  validated = true,
-) {
-  const { store } = sync,
-    name = await sync.filename(code, true);
-  await sync.capacity(store.root, bytes.length);
-  if (store.journal.pending.has(code)) reject("pending publication");
-  if (expected) {
-    if (
-      store.inventory.get(code)?.sha256 !== expected ||
-      digest(await sync.read_bytes(name)) !== expected
-    )
-      reject("mesh changed");
-    await preserve_original(sync, name, expected);
-  } else {
-    if (store.inventory.has(code)) reject("mesh exists");
-    try {
-      await sync.read_bytes(name);
-      reject("unindexed mesh exists");
-    } catch (e) {
-      if (e.code !== "ENOENT") throw e;
-    }
-  }
-  guard();
-  await store.journal.append({ type: "begin", short_code: code });
-  const sha = digest(bytes);
-  let replaced = false;
-  try {
-    await trace_activity("mesh.publish", () => durable_replace(name, bytes), {
-      bytes: bytes.length,
-    });
-    replaced = true;
-  } finally {
-    const event = await store.observation_event(code, true, true);
-    if (
-      replaced &&
-      validated &&
-      event?.record?.sha256 === sha &&
-      event.record.status === "ready" &&
-      event.record.namespace === store.inventory.namespace
-    ) {
-      await trace_activity("mesh.commit", () =>
-        store.journal.append_many([
-          event,
-          {
-            type: "validated",
-            version: MESH_VALIDATION_VERSION,
-            namespace: store.inventory.namespace,
-            short_code: code,
-            sha256: sha,
-          },
-        ]),
-      );
-    } else if (event) await store.journal.append(event);
-  }
-  if (store.inventory.get(code)?.sha256 !== sha) reject("readback failed");
-  if (validated) await store.confirm_validation_file(code, sha);
-  return sha;
-}
+import { digest, publish, reject } from "./Publication.js";
 
 export class LegacyRecovery {
   constructor(sync) {
+    if (sync.store.inventory.windowed) reject("Legacy recovery requires v1");
     this.sync = sync;
     this.store = sync.store;
     this.namespace = this.store.inventory.namespace;
@@ -86,6 +12,20 @@ export class LegacyRecovery {
       this.store.journal.db,
       "legacy-" + this.namespace,
     );
+  }
+  overview(now) {
+    if (!this.summary || now - this.summary.time >= 15000) {
+      const rows = this.store.journal.db
+        .prepare(
+          "SELECT json_extract(value,'$.state') AS state,count(*) AS n FROM inventory_values WHERE collection=? GROUP BY state",
+        )
+        .all("legacy-" + this.namespace);
+      this.summary = {
+        time: now,
+        counts: Object.fromEntries(rows.map((r) => [r.state, r.n])),
+      };
+    }
+    return this.summary.counts;
   }
   eligible(code) {
     const r = this.store.inventory.get(code),

@@ -1,7 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { validate_mesh_source } from "@fracto/sdk/terrain/Validation.js";
+import {
+  validate_mesh_source,
+  validate_window_mesh,
+} from "@fracto/sdk/terrain/Validation.js";
 import { durable_replace } from "@fracto/sdk/terrain/DurableFile.js";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -17,6 +20,10 @@ const rejected = new Set([
 ]);
 
 export async function verify_sharing_mesh(sync, code, bytes, options) {
+  if (sync.store.inventory.windowed)
+    return validate_window_mesh(bytes, code, sync.store, {
+      read_tile: sync.read_tile,
+    });
   let source;
   try {
     source = await sync.read_tile?.(code);
@@ -65,16 +72,26 @@ export async function preserve_original(sync, filename, checksum) {
  * Failed validation preserves the file and excludes it from the ready inventory.
  */
 export async function prepare_sharing_record(sync, code) {
+  if (sync.store.inventory.windowed && !sync.store.inventory.has_ready(code))
+    return { rejected: true, reason: "mesh_window_mismatch" };
   if (sync.store.is_validated(code)) return { trusted: true };
+  let checked;
   try {
     const filename = await sync.filename(code),
       bytes = await sync.read_bytes(filename);
-    const result = await verify_sharing_mesh(sync, code, bytes, {
-      allow_legacy: true,
-    });
+    checked = sha(bytes);
+    const result = await verify_sharing_mesh(
+      sync,
+      code,
+      bytes,
+      sync.store.inventory.windowed ? undefined : { allow_legacy: true },
+    );
     await sync.store.enqueue(async () => {
       if (sha(await sync.read_bytes(filename)) !== sha(bytes))
         throw fail("mesh_snapshot_changed");
+      sync.store.assert_window(code, result.metadata);
+      if (sync.store.inventory.windowed)
+        await sync.store.pin_sources(result.metadata);
       if (result.recovered) {
         await sync.capacity(sync.store.root);
         await preserve_original(sync, filename, sha(bytes));
@@ -95,16 +112,12 @@ export async function prepare_sharing_record(sync, code) {
     await sync.store.enqueue(async () => {
       const current = sync.store.inventory.get(code);
       if (!current || current.status !== "ready") return;
+      if (checked && current.sha256 !== checked)
+        throw fail("mesh_snapshot_changed");
       await sync.store.journal.append({
         type: "observe",
         short_code: code,
-        record: {
-          short_code: code,
-          namespace: current.namespace,
-          sha256: current.sha256,
-          compressed_bytes: current.compressed_bytes,
-          status: "invalid",
-        },
+        record: { ...current, status: "invalid" },
         signature: sync.store.journal.signatures.get(code),
         complete: false,
       });

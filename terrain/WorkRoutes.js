@@ -1,3 +1,4 @@
+import { WINDOW_WORK_VERSION } from "@fracto/sdk/terrain/WindowWork.js";
 import express from "express";
 import { MAX_MESH_BYTES } from "./Sync.js";
 import { cors_origin } from "@fracto/sdk/utils/Cors.js";
@@ -57,6 +58,7 @@ const safe = (fn) => async (req, res) => {
 
 export function recovery_routes(production) {
   const router = express.Router();
+  if (!production.recovery) return router;
   router.post(
     "/",
     express.json({ limit: "8kb" }),
@@ -71,6 +73,11 @@ export function recovery_routes(production) {
 
 function claim_route(production, automate, allowed, env) {
   return safe(async (req, user, res) => {
+    if (
+      production.store?.inventory?.windowed &&
+      req.query.work_version !== String(WINDOW_WORK_VERSION)
+    )
+      throw Object.assign(Error("incompatible_mesh_worker"), { status: 409 });
     if (req.query.wait_ms === undefined)
       return production.claim(user, automate);
     const wait = req.query.wait_ms;

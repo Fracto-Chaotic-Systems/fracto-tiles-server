@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { trace_activity } from "@fracto/sdk/utils/TelemetryContext.js";
 import { performance } from "node:perf_hooks";
-import { MESH_VALIDATION_VERSION } from "@fracto/sdk/terrain/InventoryJournal.js";
+import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
+import { validation_version } from "@fracto/sdk/terrain/InventoryJournal.js";
 import {
   MESH_BATCH_FILES,
   MESH_BATCH_BYTES,
@@ -60,8 +61,13 @@ async function receive_observed(sync, transfers) {
       const bytes = Buffer.from(item.data, "base64");
       if (bytes.toString("base64") !== item.data)
         throw fail("invalid_mesh_file", 422);
-      await sync.validate(item.code, bytes, item.record, item.validation);
-      return { ...item, bytes };
+      const verified = await sync.validate(
+        item.code,
+        bytes,
+        item.record,
+        item.validation,
+      );
+      return { ...item, bytes, metadata: verified?.metadata };
     }),
   );
   const queued = performance.now();
@@ -71,6 +77,7 @@ async function receive_observed(sync, transfers) {
     try {
       await timed("preconditions_ms", () =>
         settled(files, async (file) => {
+          store.assert_window(file.code, file.record);
           file.filename = await sync.filename(file.code, true);
           let current = null;
           try {
@@ -78,6 +85,8 @@ async function receive_observed(sync, transfers) {
           } catch (error) {
             if (error.code !== "ENOENT") throw error;
           }
+          if (store.inventory.windowed)
+            sync.check_destination(file.code, current, file.record);
           file.reused = current === file.record.sha256;
           if (!file.reused && current !== file.expected) {
             file.conflict = true;
@@ -96,6 +105,8 @@ async function receive_observed(sync, transfers) {
         if (file.conflict) await store.observe_file(file.code, false, true);
       throw error;
     }
+    if (store.inventory.windowed)
+      for (const file of files) await store.pin_sources(file.metadata);
     const changed = files.filter((file) => !file.reused);
     if (changed.length) {
       await timed("capacity_ms", () =>
@@ -106,7 +117,7 @@ async function receive_observed(sync, transfers) {
       );
       await timed("intent_ms", () =>
         store.journal.append_many(
-          changed.map((file) => ({ type: "begin", short_code: file.code })),
+          changed.map((file) => store.intent(file.code, file.record)),
         ),
       );
     }
@@ -139,7 +150,8 @@ async function receive_observed(sync, transfers) {
           events.push({
             type: "validated",
             short_code: file.code,
-            version: MESH_VALIDATION_VERSION,
+            version: validation_version(record),
+            ...window_fields(record),
             namespace: store.inventory.namespace,
             sha256: file.record.sha256,
           });

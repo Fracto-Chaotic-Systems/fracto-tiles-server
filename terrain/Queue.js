@@ -1,3 +1,7 @@
+import { window_layout } from "@fracto/sdk/terrain/Window.js";
+import { same_window } from "@fracto/sdk/terrain/Dependencies.js";
+import { MeshFileSync } from "./Sync.js";
+import { publish } from "./Publication.js";
 import path from "node:path";
 import {
   begin_activity,
@@ -10,6 +14,11 @@ import { MESH_DIRECTORY } from "@fracto/sdk/terrain/Paths.js";
 const ACTIVE = ["queued", "running", "stopping"];
 const snapshot = (job) => ({
   id: job.id,
+  ...(job.boundary_policy && {
+    boundary_policy: job.boundary_policy,
+    namespace: job.namespace,
+    preview_sha256: job.preview_sha256,
+  }),
   bailiwick_id: job.plan.bailiwick_id,
   status: job.status,
   level: job.plan.level,
@@ -37,6 +46,8 @@ export function create_mesh_job_queue({
     }),
   timeout_ms = 10 * 60 * 1000,
 } = {}) {
+  const windowed = Boolean(inventory_store?.inventory?.windowed);
+  const sync = windowed ? new MeshFileSync({ inventory_store }) : null;
   const jobs = new Map(),
     queue = [];
   let active = false;
@@ -97,6 +108,59 @@ export function create_mesh_job_queue({
     };
     try {
       const policyRevision = inventory_store?.levelPolicy?.state.revision;
+      const guard = () => {
+        if (finished) throw Error("Mesh job cancelled");
+        inventory_store?.levelPolicy?.require(job.plan.level);
+        if (inventory_store?.levelPolicy?.state.revision !== policyRevision)
+          throw Error("Mesh policy changed");
+      };
+      const windowRequest = async (request) => {
+        const { short_code: code } = request;
+        guard();
+        if (request.action === "window") {
+          const index = inventory_store.window_index;
+          const codes = [
+            code,
+            ...window_layout(code)
+              .slots.filter(Boolean)
+              .map((s) => s.short_code),
+          ];
+          return {
+            codes: [...new Set(codes)].filter((c) => {
+              const present = index.has(c);
+              if (typeof present !== "boolean") throw Error("Unknown coverage");
+              return present;
+            }),
+            record: inventory_store.inventory.get(code),
+          };
+        }
+        if (request.action !== "commit")
+          throw Error("Invalid window worker request");
+        await inventory_store.enqueue(async () => {
+          guard();
+          inventory_store.assert_window(code, request);
+          if (request.reuse) {
+            const record = inventory_store.inventory.get(code);
+            if (
+              record?.status !== "ready" ||
+              request.sha256 !== record.sha256 ||
+              !same_window(record, request)
+            )
+              throw Error("Mesh changed");
+            return;
+          }
+          await publish(
+            sync,
+            code,
+            Buffer.from(request.compressed),
+            request.expected,
+            guard,
+            true,
+            request.metadata,
+            guard,
+          );
+        });
+      };
       worker = create_worker({
         telemetryContext: job.telemetry.context,
         telemetryObservation: telemetry_runtime()?.workerObservation || null,
@@ -104,13 +168,16 @@ export function create_mesh_job_queue({
           ...job.plan,
           tiles: job.plan.tiles.map((tile) => ({
             ...tile,
-            force_rebuild:
-              inventory_store?.inventory?.get?.(tile.short_code)?.status ===
-              "invalid",
+            force_rebuild: ["invalid", "stale"].includes(
+              inventory_store?.inventory?.get?.(tile.short_code)?.status,
+            ),
           })),
         },
-        source_identity,
-        cache_root: path.resolve(cache_root),
+        source_identity: windowed
+          ? inventory_store.source_identity
+          : source_identity,
+        ...(windowed ? { windowed, mesh_layout: inventory_store.layout } : {}),
+        cache_root: path.resolve(windowed ? inventory_store.root : cache_root),
         maintain_inventory: Boolean(inventory_store),
       });
       worker.on("message", (message) => {
@@ -120,8 +187,9 @@ export function create_mesh_job_queue({
           telemetry_runtime()?.relay(message.telemetryEvent);
         } else if (message.inventory_request) {
           const request = message.inventory_request;
-          const operation =
-            request.action === "begin"
+          const operation = windowed
+            ? () => windowRequest(request)
+            : request.action === "begin"
               ? () => {
                   inventory_store?.levelPolicy?.require(job.plan.level);
                   if (
@@ -143,22 +211,28 @@ export function create_mesh_job_queue({
           Promise.resolve()
             .then(operation)
             .then(
-              () => {
+              (value) => {
                 if (!finished)
                   worker.postMessage({
-                    inventory_response: { id: request.id },
+                    inventory_response: { id: request.id, value },
                   });
               },
-              () => {
+              (error) => {
                 if (!finished)
                   worker.postMessage({
-                    inventory_response: { id: request.id, error: true },
+                    inventory_response: {
+                      id: request.id,
+                      error: true,
+                      code: error.code,
+                    },
                   });
               },
             );
         } else if (message.progress && !message.progress.warning) {
-          if (message.progress.mesh_ready)
+          if (message.progress.mesh_ready) {
             job.preview_short_code = message.progress.short_code;
+            if (windowed) job.preview_sha256 = message.progress.sha256;
+          }
           const { processed, created, reused, failed, short_code } =
             message.progress;
           Object.assign(job, {
@@ -221,6 +295,10 @@ export function create_mesh_job_queue({
         telemetry: begin_activity("mesh.queue", { phase: "queued" }),
         id: randomUUID(),
         identity,
+        namespace: windowed ? inventory_store.inventory.namespace : undefined,
+        boundary_policy: windowed
+          ? inventory_store.inventory.profile.boundary_policy
+          : undefined,
         plan,
         total: plan.tiles.length,
         missing: plan.missing_tiles.length,

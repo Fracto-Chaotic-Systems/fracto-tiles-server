@@ -1,3 +1,4 @@
+import { same_window } from "@fracto/sdk/terrain/Dependencies.js";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import {
   check_mesh_record,
@@ -11,11 +12,11 @@ import {
   matches_peer_validation,
 } from "@fracto/sdk/terrain/PeerValidation.js";
 import { validate_mesh_envelope } from "@fracto/sdk/terrain/Validation.js";
-import { publish, digest } from "./LegacyRecovery.js";
+import { publish, digest } from "./Publication.js";
 import { ReplicationQueue } from "./ReplicationQueue.js";
 
 import { CHECK_SIZE } from "./Reconciliation.js";
-function check(records, probe = false) {
+function check(records, probe = false, version) {
   if (
     !Array.isArray(records) ||
     !records.length ||
@@ -25,7 +26,7 @@ function check(records, probe = false) {
   const codes = new Set();
   let bytes = 0;
   for (const r of records) {
-    check_mesh_record(r);
+    check_mesh_record(r, version);
     if (
       typeof r.short_code !== "string" ||
       typeof r.sha256 !== "string" ||
@@ -63,11 +64,14 @@ export class MeshReplication {
     return { ...this.queue.claim(peer), identity: this.sync.identity() };
   }
   async read({ peer, lease, records }) {
-    check(records);
+    check(records, false, this.sync.protocol_version);
     const files = [];
     for (const record of records) {
       const code = record.short_code;
-      if (!this.queue.owns(peer, lease, record))
+      if (
+        !this.queue.owns(peer, lease, record) ||
+        !same_window(record, this.store.inventory.get(code))
+      )
         throw fail("mesh_snapshot_changed");
       // Leave unreadable items for retry without starving other valid tiles.
       if (!this.store.is_validated(code, record.sha256)) continue;
@@ -107,11 +111,13 @@ export class MeshReplication {
   }
   async inspect(record, probe = false) {
     const code = record.short_code;
+    this.store.assert_window(code, record);
     if (this.busy(code)) return "retry";
     const current = this.store.inventory.get(code);
     if (!current) return "missing";
     if (
       current.status !== "ready" ||
+      !same_window(current, record) ||
       current.sha256 !== record.sha256 ||
       current.compressed_bytes !== record.bytes
     )
@@ -148,7 +154,13 @@ export class MeshReplication {
     if (
       typeof data !== "string" ||
       data.length !== Math.ceil(record.bytes / 3) * 4 ||
-      !matches_peer_validation(validation, code, record, this.sync.identity())
+      (!this.store.inventory.windowed &&
+        !matches_peer_validation(
+          validation,
+          code,
+          record,
+          this.sync.identity(),
+        ))
     )
       throw fail("invalid_mesh_file", 422);
     const bytes = Buffer.from(data, "base64");
@@ -158,7 +170,16 @@ export class MeshReplication {
       digest(bytes) !== record.sha256
     )
       throw fail("mesh_checksum_mismatch", 422);
-    validate_mesh_envelope(bytes, code, this.store.journal.source_identity);
+    let metadata;
+    if (this.store.inventory.windowed)
+      ({ metadata } = await this.sync.validate(
+        code,
+        bytes,
+        record,
+        validation,
+      ));
+    else
+      validate_mesh_envelope(bytes, code, this.store.journal.source_identity);
     // No network I/O or catalog scan under the owner's lock. Recheck at
     // publication because generation may have won the race since the offer.
     return this.store.enqueue(async () => {
@@ -186,12 +207,21 @@ export class MeshReplication {
           return "conflict";
         if (change) await this.store.journal.append(change);
         if (this.store.inventory.has(code)) {
+          if (metadata) await this.store.pin_sources(metadata);
           await this.store.confirm_validation_file(code, record.sha256);
           return "duplicate";
         }
-        await publish(this.sync, code, bytes, undefined, () => {
-          if (this.busy(code)) throw fail("mesh_jobs_active");
-        });
+        await publish(
+          this.sync,
+          code,
+          bytes,
+          undefined,
+          () => {
+            if (this.busy(code)) throw fail("mesh_jobs_active");
+          },
+          true,
+          metadata ?? record,
+        );
         return "stored";
       } catch (e) {
         if (e.message === "unindexed mesh exists") return "conflict";
@@ -208,7 +238,7 @@ export class MeshReplication {
         throw fail("invalid_mesh_request", 400);
       records = files.map((f) => f?.record);
     }
-    check(records, probe);
+    check(records, probe, this.sync.protocol_version);
     const results = [];
     for (const [i, r] of records.entries()) {
       let status;

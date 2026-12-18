@@ -1,13 +1,26 @@
 import { Worker, isMainThread, parentPort } from "node:worker_threads";
 import { trace_activity } from "@fracto/sdk/utils/TelemetryContext.js";
 import { gunzipSync } from "node:zlib";
-import { encode_terrain_mesh } from "@fracto/sdk/terrain/Cache.js";
+import {
+  encode_terrain_mesh,
+  encode_window_mesh,
+} from "@fracto/sdk/terrain/Cache.js";
 import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
 import { pack_terrain_mesh } from "@fracto/sdk/terrain/Pack.js";
 import { validate_mesh_source } from "@fracto/sdk/terrain/Validation.js";
 
 // One reusable CPU lane keeps gzip and numerical comparisons off the HTTP event loop.
-function compute({ operation, json, metadata, code, identity, bytes }) {
+function compute({ operation, json, metadata, code, identity, bytes, window }) {
+  if (window) {
+    if (operation === "audit")
+      return import("./MigrationInput.js").then(({ audit_input }) =>
+        audit_input(window, bytes),
+      );
+    if (operation === "build") return encode_window_mesh(window);
+    if (operation === "verify" && bytes)
+      return encode_window_mesh(window, bytes);
+    throw Error("Unsupported window operation");
+  }
   const tile = JSON.parse(json);
   if (operation === "recover")
     return validate_mesh_source(Buffer.from(bytes), code, tile, identity, {
@@ -26,9 +39,9 @@ function compute({ operation, json, metadata, code, identity, bytes }) {
   };
 }
 if (!isMainThread)
-  parentPort.on("message", (task) => {
+  parentPort.on("message", async (task) => {
     try {
-      parentPort.postMessage({ result: compute(task) });
+      parentPort.postMessage({ result: await compute(task) });
     } catch (e) {
       parentPort.postMessage({ error: e.code || "invalid_mesh" });
     }

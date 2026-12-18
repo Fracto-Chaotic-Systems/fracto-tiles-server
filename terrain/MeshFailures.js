@@ -1,4 +1,4 @@
-import { reject } from "./LegacyRecovery.js";
+import { reject } from "./Publication.js";
 
 // Only final tile outcomes enter the registry. This table deliberately has
 // no foreign key to the rolling 50-job receipt window.
@@ -77,8 +77,12 @@ export default class MeshFailures {
       job.level,
       row.tile,
       job.id,
-      state === "held" ? "legacy_review" : "attempts_exhausted",
-      diagnostic || "legacy_review",
+      this.p.repairs && (state === "held" || job.plan?.repair)
+        ? "repair_held"
+        : state === "held"
+          ? "legacy_review"
+          : "attempts_exhausted",
+      diagnostic || (this.p.repairs ? "repair_held" : "legacy_review"),
       row.attempts,
       at,
       at,
@@ -112,7 +116,7 @@ export default class MeshFailures {
     for (const r of rows) {
       r.assigned = this.p.store.levelPolicy?.permits(r.level) ?? true;
       r.ready = this.p.store.inventory.get(r.code)?.status === "ready";
-      r.retryable = r.assigned && (r.ready || this.p.recovery.eligible(r.code));
+      r.retryable = r.assigned && (r.ready || this.p.eligible(r.code));
     }
     return {
       rows,
@@ -169,7 +173,7 @@ export default class MeshFailures {
     if (
       action === "retry" &&
       p.store.inventory.get(code)?.status !== "ready" &&
-      !p.recovery.eligible(code)
+      !p.eligible(code)
     )
       reject("Legacy review required");
     const status = { dismiss: "dismissed", retry: "queued", reopen: "open" }[

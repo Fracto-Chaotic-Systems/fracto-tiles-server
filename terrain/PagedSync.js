@@ -1,3 +1,4 @@
+import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
 import express from "express";
 import { randomUUID } from "node:crypto";
 import {
@@ -18,6 +19,7 @@ const wire = (row) => {
     sha256: row.sha256,
     bytes: row.compressed_bytes,
     status: row.status,
+    ...window_fields(row),
   };
 };
 
@@ -186,12 +188,7 @@ export class PagedMeshSessions {
             s.counts[key] += Number(Boolean(result[key]));
           const current = this.store.inventory.get(row.short_code);
           if (!current) throw fail("mesh_snapshot_changed");
-          records.push({
-            short_code: current.short_code,
-            sha256: current.sha256,
-            bytes: current.compressed_bytes,
-            status: current.status,
-          });
+          records.push(wire(current));
           s.files_checked++;
           s.expected_revision = this.store.inventory.revision;
         }
@@ -233,7 +230,7 @@ export class PagedMeshSessions {
     }
   }
   prepare(id, code, record) {
-    check_mesh_record(record);
+    check_mesh_record(record, this.sync.protocol_version);
     if (record.short_code !== code) throw fail("invalid_mesh_request", 400);
     return this.operation(id, () =>
       this.prepare_record(this.get(id), code, record),
@@ -273,7 +270,7 @@ export class PagedMeshSessions {
     const codes = new Set();
     let bytes = 0;
     for (const record of records) {
-      check_mesh_record(record);
+      check_mesh_record(record, this.sync.protocol_version);
       if (codes.has(record.short_code)) throw fail("invalid_mesh_request", 400);
       codes.add(record.short_code);
       bytes += record.bytes;

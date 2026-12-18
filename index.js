@@ -39,6 +39,8 @@ import { handle_automation, handle_automation_create, handle_automation_claim, h
 import { require_enabled_user_if_configured } from "@fracto/sdk/utils/ServiceAuthorization.js"
 import { record_runtime_metric } from "@fracto/sdk/utils/WindowedMetrics.js"
 import {create_terrain_cache_handlers} from './terrain/Jobs.js'
+import {index_from_levels} from '@fracto/sdk/terrain/Dependencies.js'
+import {TERRAIN_MESH_PROFILE} from '@fracto/sdk/terrain/Profile.js'
 import {initialize_mesh_storage} from "@fracto/sdk/terrain/Paths.js"
 import {create_mesh_handler} from './terrain/Access.js'
 import {MeshInventoryStore} from "@fracto/sdk/terrain/InventoryStore.js"
@@ -84,7 +86,13 @@ await initialize_mesh_storage()
 const mesh_source_identity = {
    source_generation: process.env.FRACTO_TILE_SOURCE_GENERATION || 'remote-default',
 }
-const mesh_inventory = await new MeshInventoryStore({source_identity: mesh_source_identity, backend: 'sqlite'}).initialize()
+const mesh_inventory = await new MeshInventoryStore({
+   source_identity: mesh_source_identity,
+   backend: 'sqlite',
+   window_index: TERRAIN_MESH_PROFILE.version === 2
+      ? index_from_levels(level => FractoIndexedTiles.get_set_level('indexed', level))
+      : undefined,
+}).initialize()
 mesh_inventory.levelPolicy = new LevelPolicy(mesh_inventory)
 const mesh_levels = mesh_inventory.inventory.summary().levels
 for (const {level, ready, total, stale, invalid} of mesh_levels) {
@@ -114,7 +122,7 @@ const production =
     : null;
 if (production)
   telemetry_runtime()?.register_gauge("mesh.production", () => ({queued: production.active ? Math.max(0, production.active.total - production.active.processed - production.leases.size) : 0, inFlight: production.leases.size, reason: production.active?.paused ? "paused" : production.leases.size ? "active" : "waiting"}));
-if (production)
+if (production?.recovery)
   app.use(
     "/internal/mesh-recovery",
     require_internal_service,

@@ -1,10 +1,11 @@
+import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Profile.js";
 import { randomUUID } from "node:crypto";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 import {
   transform_region,
   transform_candidates,
 } from "@fracto/sdk/terrain/TransformPlan.js";
-import { reject } from "./LegacyRecovery.js";
+import { reject } from "./Publication.js";
 
 const whole = { focal_point: { x: 0, y: 0 }, scope: 4, aspect_ratio: 1 };
 const initial = {
@@ -18,7 +19,7 @@ const initial = {
 // Merge those entries before sorting y, and never reorder the shared index.
 function* spatial_candidates(level, data, region, eligible) {
   const columns = data.columns.slice().sort((a, b) => a.left - b.left);
-  for (let i = 0; i < columns.length; ) {
+  for (let i = 0; i < columns.length;) {
     const left = columns[i].left;
     const tiles = [];
     do {
@@ -148,7 +149,7 @@ export default class MeshTargets {
             { columns: [column] },
             region,
             (code) => {
-              if (!seen?.has(code) && this.p.recovery.eligible(code)) {
+              if (!seen?.has(code) && this.p.eligible(code)) {
                 seen?.add(code);
                 run.total++;
               }
@@ -208,7 +209,7 @@ export default class MeshTargets {
         let tiles = [],
           visited = 0;
         for (const tile of spatial_candidates(level, data, region, (code) =>
-          this.p.recovery.eligible(code),
+          this.p.eligible(code),
         )) {
           if (tile && !seen.has(tile.short_code)) {
             tiles.push(tile);
@@ -234,26 +235,36 @@ export default class MeshTargets {
       region,
       coverage_kind: "pending-indexed",
       sample_spacing: 2 ** (2 - level) / 256,
-      boundary_policy: "clamp-local-v1",
+      boundary_policy: (this.p.store.inventory?.profile ?? TERRAIN_MESH_PROFILE)
+        .boundary_policy,
       tiles,
       missing_tiles: [],
     };
   }
   async discover() {
     const p = this.p;
+    if (this.window_index !== p.store.window_index) {
+      this.reset();
+      this.window_index = p.store.window_index;
+    }
     const blocked = () =>
       this.config.paused ||
       this.preparing ||
-      !this.getLevel ||
-      this.retryAt > p.now() ||
-      p.active ||
+      p.busy() ||
       p.store.sync_owner ||
+      p.store.paged_sync_owner ||
       p.store.journal.pending.size ||
       p.sync.has_active_jobs();
     if (blocked()) return;
+    if (p.repairs?.run() || !this.getLevel || this.retryAt > p.now()) return;
     if (!this.levels) {
       await this.prepare();
-      if (!this.levels || blocked()) return;
+      if (
+        !this.levels ||
+        blocked() ||
+        this.window_index !== p.store.window_index
+      )
+        return;
     }
     this.cursor ??= this.scan();
     for (let n = 0; n < 2048; n++) {

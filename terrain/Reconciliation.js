@@ -1,3 +1,4 @@
+import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
 import { randomUUID } from "node:crypto";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 import { mesh_sync_error as fail } from "@fracto/sdk/terrain/SyncProtocol.js";
@@ -93,6 +94,7 @@ export class Reconciliation {
         continue;
       const r = q.store.inventory.get(code);
       records.push({
+        ...window_fields(r),
         short_code: code,
         status: "ready",
         sha256: sha,
