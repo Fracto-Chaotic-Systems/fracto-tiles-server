@@ -113,6 +113,19 @@ export function work_routes(production, allowed, env = process.env) {
     res.locals.meshPrincipal = principal;
     next();
   });
+  // The lab operator may verify the bounded flight roots through the same
+  // authenticated channel as queue controls. No arbitrary level or retirement.
+  if (production.store?.fresh?.counts[3] && production.migration)
+    router.post(
+      "/audit-level-3",
+      express.json({ limit: "1kb" }),
+      safe((req) => {
+        if (Object.keys(req.body ?? {}).length)
+          throw Object.assign(Error("Unexpected audit parameters"), { status: 400 });
+        production.store.levelPolicy.require(3);
+        return production.migration.freshAcceptance(3);
+      }),
+    );
   router.post(
     "/failures",
     express.json({ limit: "2kb" }),

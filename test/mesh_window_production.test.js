@@ -849,9 +849,13 @@ test("fresh release isolates legacy data, requires enrollment, and audits just t
   await assert.rejects(p.migration.freshAcceptance(3), /Pause/);
   p.enqueue(plan("030", "031"));
   clearInterval(p.timer);
+  // M3 closes discovery immediately after submitting a single manual job.
+  p.targets.change({ revision: 1, action: "pause" });
+  const post = await http(t, p);
+  assert.equal((await post("audit-level-3")).status, 409);
   for (let i = 0; p.active && i < 6; i++) await p.tick();
   assert.equal(p.active, null);
-  p.targets.change({ revision: 1, action: "pause" });
+  assert.equal(p.targets.config.paused, true);
   const { streams, coverage } = p.overview().performance;
   const local = streams.find((s) => s.worker === "local");
   assert.equal(local.created, 2);
@@ -866,7 +870,10 @@ test("fresh release isolates legacy data, requires enrollment, and audits just t
     assert.equal(local.timings[k].n, 2);
   assert.equal(coverage[0].minutes, 0);
   assert.equal(coverage[1].minutes, null);
-  const report = await p.migration.freshAcceptance(3);
+  const response = await post("audit-level-3");
+  assert.equal(response.status, 200);
+  const report = await response.json();
+  assert.equal(report.level, 3);
   assert.equal(report.passed, true, JSON.stringify(report.issues));
   assert.ok(report.levels[0].edges.compared);
   assert.equal(report.retired, false);
