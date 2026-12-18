@@ -52,7 +52,33 @@ export default class MeshMigration {
       this.running = false;
     }
   }
-  reserve() {
+  async freshAcceptance(level, on_issue) {
+    const { store, targets } = this.p;
+    if (!store.fresh || !Number.isInteger(level) || !store.fresh.counts[level])
+      reject("Invalid fresh level", 400);
+    const { audit_acceptance } = await import("./MeshAcceptance.js");
+    const guard = this.reserve(true);
+    const check = () => {
+      guard();
+      if (!targets.config.paused) reject("Pause discovery for fresh audit");
+    };
+    try {
+      return await store.enqueue(async () => {
+        check();
+        const report = await audit_acceptance(
+          this.p,
+          "fresh-" + level,
+          on_issue,
+          level,
+        );
+        check();
+        return report;
+      });
+    } finally {
+      this.running = false;
+    }
+  }
+  reserve(allowPaused = false) {
     const p = this.p,
       { store } = p;
     if (store.migration_retired) reject("mesh migration retired");
@@ -60,7 +86,7 @@ export default class MeshMigration {
     const policy = store.levelPolicy?.state?.revision;
     const index = store.window_index;
     const guard = (level, ownIntent) => {
-      const blocked = p.repairs.blocked(ownIntent);
+      const blocked = p.repairs.blocked(ownIntent, allowPaused);
       if (blocked) reject(blocked);
       if (level != null) store.levelPolicy?.require(level);
       if (

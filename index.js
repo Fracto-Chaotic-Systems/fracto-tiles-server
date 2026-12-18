@@ -9,6 +9,8 @@ for (const name of ["FRACTO_MESH_LAB_BYPASS", "FRACTO_ADMIN_SYNC_LAB_BYPASS"]) {
     read() { return process.env[name] ?? null; },
   });
 }
+import {monitorProduction} from "./terrain/ProductionMetrics.js"
+import {freshRequest,freshStore} from "./terrain/FreshStore.js"
 import {LevelPolicy, level_handler} from "./terrain/LevelPolicy.js";
 import { Production } from "./terrain/Production.js";
 import { MeshFileSync } from "./terrain/Sync.js";
@@ -82,18 +84,27 @@ const mesh_cors = create_service_cors({
    additional_origins: () => mesh_lab_origins(),
    allow_headers: ["Content-Type", "X-Requested-With", "X-Fracto-Service-Token", "X-Fracto-Mesh-Client"],
 })
-await initialize_mesh_storage()
+const fresh = freshRequest(process.argv.slice(2))
+if (fresh && !fresh.init && process.env.FRACTO_MESH_PRODUCTION !== "true") throw Error("Fresh store requires managed production")
+if (!fresh) await initialize_mesh_storage()
 const mesh_source_identity = {
    source_generation: process.env.FRACTO_TILE_SOURCE_GENERATION || 'remote-default',
 }
-const mesh_inventory = await new MeshInventoryStore({
+const mesh_inventory = fresh ? await freshStore(fresh, mesh_source_identity,
+   level => FractoIndexedTiles.get_set_level('indexed', level)) : await new MeshInventoryStore({
    source_identity: mesh_source_identity,
    backend: 'sqlite',
    window_index: TERRAIN_MESH_PROFILE.version === 2
       ? index_from_levels(level => FractoIndexedTiles.get_set_level('indexed', level))
       : undefined,
 }).initialize()
-mesh_inventory.levelPolicy = new LevelPolicy(mesh_inventory)
+if (fresh?.init) {
+   await mesh_inventory.close()
+   const receipt = {...mesh_inventory.fresh, paused: true, server: mesh_inventory.levelPolicy.id}
+   await new Promise(resolve => process.stdout.write(JSON.stringify(receipt) + "\n", resolve))
+   process.exit(0)
+}
+mesh_inventory.levelPolicy ??= new LevelPolicy(mesh_inventory)
 const mesh_levels = mesh_inventory.inventory.summary().levels
 for (const {level, ready, total, stale, invalid} of mesh_levels) {
    console.log(`Mesh inventory level ${level}: ${ready}/${total}/${stale}/${invalid}`)
@@ -107,7 +118,7 @@ const production =
           has_active_jobs: () => terrain_cache.has_active_jobs(),
           read_tile: async (code) => {
             try {
-              return await FractoTileCache.get_tile(code);
+              return await FractoTileCache.get_tile(code, production.metrics.stream(code.length,"source").record);
             } finally {
               FractoTileCache.release_tile(code);
             }
@@ -120,6 +131,7 @@ const production =
         },
       )
     : null;
+if (production) monitorProduction(production, () => FractoTileCache.get_stats())
 if (production)
   telemetry_runtime()?.register_gauge("mesh.production", () => ({queued: production.active ? Math.max(0, production.active.total - production.active.processed - production.leases.size) : 0, inFlight: production.leases.size, reason: production.active?.paused ? "paused" : production.leases.size ? "active" : "waiting"}));
 if (production?.recovery)
@@ -133,9 +145,14 @@ if (production) app.post('/internal/mesh-production/drain',require_internal_serv
    res.json({browserLimit:0})
 })
 const terrain_cache = create_terrain_cache_handlers({production, source_identity: mesh_source_identity, inventory_store: mesh_inventory})
-const handle_mesh = create_mesh_handler({source_identity: mesh_source_identity, inventory_store: mesh_inventory})
+const handle_mesh = create_mesh_handler({root: mesh_inventory.root, source_identity: mesh_source_identity, inventory_store: mesh_inventory})
 app.post('/internal/mesh-sync/levels', require_internal_service, express.json({limit:'64kb'}), level_handler(mesh_inventory.levelPolicy, terrain_cache.has_active_jobs, production))
-app.use('/internal/mesh-sync', require_internal_service, create_mesh_file_sync_router({
+if (fresh) app.post('/internal/mesh-production/fresh-audit', require_internal_service, express.json({limit:'1kb'}), async (req,res) => {
+   try { res.json(await production.migration.freshAcceptance(req.body?.level)) }
+   catch (error) { res.status(error.status || 503).json({error:error.status ? error.message : 'Fresh audit unavailable'}) }
+})
+// Membership remains available. No inherited replication peers or legacy sessions.
+if (!fresh) app.use('/internal/mesh-sync', require_internal_service, create_mesh_file_sync_router({
    inventory_store: mesh_inventory,
    production,
    has_active_jobs: terrain_cache.has_active_jobs,
@@ -177,6 +194,7 @@ app.get('/mesh-production', (req,res) => {
    const principal = mesh_principal(req, res.locals.enabledUser, mesh_operators)
    res.set('Cache-Control', 'no-store').json({
       enabled: Boolean(production),
+      fresh: mesh_inventory.fresh,
       allowed: Boolean(production?.browserLimit && principal),
       assigned_levels: mesh_inventory.levelPolicy.levels,
       assignment_pending: Boolean(mesh_inventory.levelPolicy.state.operation_id || mesh_inventory.levelPolicy.hold),

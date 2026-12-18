@@ -80,7 +80,9 @@ export class LevelPolicy {
     }
   }
   get levels() {
-    return this.ready &&
+    return (!this.store.freshMembers ||
+      same(this.store.freshMembers, this.state.members)) &&
+      this.ready &&
       !this.hold &&
       !this.state.operation_id &&
       !this.membership.blocked
@@ -88,7 +90,10 @@ export class LevelPolicy {
       : [];
   }
   permits(level) {
-    return this.levels.includes(level);
+    return (
+      this.levels.includes(level) &&
+      (!this.store.fresh || !!this.store.fresh.counts[level])
+    );
   }
   require(level) {
     if (!this.permits(level)) throw fail("mesh_level_not_assigned");
@@ -189,6 +194,8 @@ export class LevelPolicy {
       case "configure": {
         const members = policy_members(body.members);
         if (
+          (this.store.freshMembers &&
+            !same(this.store.freshMembers, members)) ||
           !members.includes(this.id) ||
           state.group_id !== body.group_id ||
           (state.members &&
@@ -238,6 +245,11 @@ export class LevelPolicy {
       case "begin": {
         const id = policy_id(body.request_id),
           levels = normalize_levels(body.levels);
+        if (
+          this.store.fresh &&
+          levels.some((level) => !this.store.fresh.counts[level])
+        )
+          throw fail("mesh_level_not_assigned");
         const existing = this.operations.get(id);
         if (existing) {
           if (!same(existing.operation.levels, levels))

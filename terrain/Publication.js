@@ -20,6 +20,7 @@ export async function publish(
   validated = true,
   window_record,
   beforeRename,
+  metrics,
 ) {
   const { store } = sync,
     name = await sync.filename(code, true);
@@ -75,6 +76,7 @@ export async function publish(
       }
     : beforeRename;
   let replaced = false;
+  const started = performance.now();
   try {
     await trace_activity(
       "mesh.publish",
@@ -84,6 +86,7 @@ export async function publish(
       },
     );
     replaced = true;
+    metrics?.record("publish_ms", performance.now() - started);
   } finally {
     const event = await store.observation_event(code, true, true);
     if (
@@ -93,6 +96,7 @@ export async function publish(
       event.record.status === "ready" &&
       event.record.namespace === store.inventory.namespace
     ) {
+      const commit = performance.now();
       await trace_activity("mesh.commit", () =>
         store.journal.append_many([
           event,
@@ -106,6 +110,7 @@ export async function publish(
           },
         ]),
       );
+      metrics?.record("commit_ms", performance.now() - commit);
     } else if (event) {
       // A different valid gzip with the same window is still a failed write.
       if (

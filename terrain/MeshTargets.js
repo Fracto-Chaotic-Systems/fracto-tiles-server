@@ -70,6 +70,9 @@ export default class MeshTargets {
         !["first", "last"].includes(priority)
       )
         reject("Invalid level range or priority", 400);
+      const bounds = this.p.store.fresh;
+      if (bounds && (first < bounds.first || last > bounds.last))
+        reject("Outside fresh level range", 400);
       const assigned = this.p.store.levelPolicy?.levels;
       if (assigned && !assigned.some((n) => n >= first && n <= last))
         reject("No assigned levels in range", 409);

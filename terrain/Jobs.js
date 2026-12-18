@@ -65,6 +65,10 @@ export function create_terrain_cache_handlers({
   return {
     has_active_jobs: () => queue.busy() || Boolean(production?.busy()),
     start: async (req, res) => {
+      if (inventory_store?.fresh)
+        return res
+          .status(409)
+          .json({ error: "Use bounded Mesh Transforms production" });
       const id = Number(req.body?.bailiwick_id);
       if (!Number.isSafeInteger(id) || id <= 0)
         return res.status(400).json({ error: "Invalid bailiwick id" });

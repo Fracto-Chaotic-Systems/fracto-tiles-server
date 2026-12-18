@@ -177,6 +177,14 @@ async function receive_observed(sync, transfers) {
     if (error) throw error.reason;
     if (changed_during_read) throw changed_during_read;
     timing.total_ms = performance.now() - started;
+    // A batch may span levels. Report its wall time once, never per file.
+    const levels = new Set(files.map((file) => file.code.length));
+    const stats = store.productionMetrics?.stream(
+      levels.size === 1 ? files[0].code.length : 0,
+      "replica",
+    );
+    if (stats)
+      for (const [stage, ms] of Object.entries(timing)) stats.record(stage, ms);
     return {
       results: files.map((f) =>
         f.reused ? { reused: true } : { stored: true },

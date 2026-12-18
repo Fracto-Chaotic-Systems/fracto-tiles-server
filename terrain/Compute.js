@@ -10,15 +10,19 @@ import { pack_terrain_mesh } from "@fracto/sdk/terrain/Pack.js";
 import { validate_mesh_source } from "@fracto/sdk/terrain/Validation.js";
 
 // One reusable CPU lane keeps gzip and numerical comparisons off the HTTP event loop.
-function compute({ operation, json, metadata, code, identity, bytes, window }) {
+function compute(
+  { operation, json, metadata, code, identity, bytes, window },
+  timing,
+) {
   if (window) {
     if (operation === "audit")
       return import("./MigrationInput.js").then(({ audit_input }) =>
         audit_input(window, bytes),
       );
-    if (operation === "build") return encode_window_mesh(window);
+    if (operation === "build")
+      return encode_window_mesh(window, undefined, timing);
     if (operation === "verify" && bytes)
-      return encode_window_mesh(window, bytes);
+      return encode_window_mesh(window, bytes, timing);
     throw Error("Unsupported window operation");
   }
   const tile = JSON.parse(json);
@@ -41,23 +45,27 @@ function compute({ operation, json, metadata, code, identity, bytes, window }) {
 if (!isMainThread)
   parentPort.on("message", async (task) => {
     try {
-      parentPort.postMessage({ result: await compute(task) });
+      const timing = {};
+      parentPort.postMessage({ result: await compute(task, timing), timing });
     } catch (e) {
       parentPort.postMessage({ error: e.code || "invalid_mesh" });
     }
   });
 let worker,
   chain = Promise.resolve();
-export function compute_mesh(task) {
+export function compute_mesh(task, metrics) {
   return trace_activity(
     task.operation === "build" ? "mesh.build" : "mesh.validate",
-    () => compute_observed(task),
+    () => compute_observed(task, metrics),
   );
 }
-function compute_observed(task) {
+function compute_observed(task, metrics) {
+  const queued = performance.now();
   const next = chain.then(
     () =>
       new Promise((resolve, reject) => {
+        const start = performance.now();
+        metrics?.record("compute_wait_ms", start - queued);
         const w = (worker ??= new Worker(new URL(import.meta.url)));
         w.ref();
         const timer = setTimeout(() => w.terminate(), 30000);
@@ -73,7 +81,13 @@ function compute_observed(task) {
           worker = null;
           reject(Error("mesh worker stopped"));
         }
-        function message({ error, result }) {
+        function message({ error, result, timing }) {
+          metrics?.record(
+            task.operation === "build" ? "build_ms" : "validate_ms",
+            performance.now() - start,
+          );
+          for (const [stage, ms] of Object.entries(timing || {}))
+            metrics?.record(stage, ms);
           cleanup();
           if (error)
             reject(Object.assign(Error(error), { code: error, status: 422 }));

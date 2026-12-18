@@ -1,3 +1,4 @@
+import { ProductionMetrics } from "./ProductionMetrics.js";
 import { create_window_reader } from "@fracto/sdk/terrain/Window.js";
 import {
   window_source_json,
@@ -44,8 +45,10 @@ export class Production {
       browserPrefix = "",
     } = {},
   ) {
+    this.metrics = new ProductionMetrics(now);
     this.sync = sync;
     this.store = sync.store;
+    this.store.productionMetrics = this.metrics;
     this.ns = this.store.inventory.namespace;
     this.db = this.store.journal.db;
     this.jobs = new SqliteCollection(this.db, "production-jobs");
@@ -160,6 +163,8 @@ export class Production {
     )
       reject("mesh production busy");
     this.store.levelPolicy?.require(plan.level);
+    if (this.store.fresh && this.targets.config.paused)
+      reject("Fresh production paused");
     const { tiles, ...header } = plan;
     if (tiles.some((t) => t.short_code.length !== plan.level))
       reject("Invalid tile level", 400);
@@ -223,6 +228,7 @@ export class Production {
       this.db.exec("ROLLBACK");
       throw e;
     }
+    if (j.held) this.metrics.stream(j.level, "local").count("held", 0, j.held);
     this.active = j;
     this.start();
     return this.get(j.id);
@@ -352,6 +358,7 @@ export class Production {
         diagnostic === "lease_expired" ? "lease_expired" : "attempt_retry",
     });
     l.telemetry?.end("failed");
+    l.metrics?.count("retries");
     l.job.retries = (l.job.retries || 0) + 1;
     this.save(l.job);
     if (
@@ -408,6 +415,10 @@ export class Production {
       this.db.exec("ROLLBACK");
       throw e;
     }
+    if (l.metrics) {
+      l.metrics.count(state, state === "created" ? result.bytes : 0);
+      l.metrics.record("lease_ms", performance.now() - l.started);
+    }
     l.telemetry?.end(
       state === "failed"
         ? "failed"
@@ -448,6 +459,10 @@ export class Production {
       : null;
     return {
       job,
+      performance: this.metrics.snapshot(
+        this.store.fresh ? this.store.inventory.summary().levels : [],
+        this.store.fresh?.counts,
+      ),
       workers: {
         active: live.length,
         waiting: this.browserClaims.waiting,
@@ -498,15 +513,20 @@ export class Production {
       this.readWindow = create_window_reader({
         source_generation: this.store.source_identity.source_generation,
         has: (code) => index.has(code),
-        read_tile: (code) => this.sync.read_tile(code),
+        read_tile: (code) =>
+          this.metrics
+            .stream(code.length, "source")
+            .time("source_ms", () => this.sync.read_tile(code)),
         retain_json: true,
       });
     }
     const started = performance.now();
     l.window = await l.telemetry.run(() => this.readWindow(l.row.code));
+    l.metrics.record("window_ms", performance.now() - started);
     l.metadata = l.window.metadata;
     l.sha = l.metadata.source_sha256;
     if (l.user !== "local") l.json = window_source_json(l.window);
+    l.prepared = performance.now();
     this.check(l.token, l.user);
     l.telemetry.event("started", {
       reason: "lease_prepared",
@@ -585,6 +605,11 @@ export class Production {
       runtime_height_scale: "navigator_scope/25",
     };
     const l = {
+      metrics: this.metrics.stream(
+        j.level,
+        user === "local" ? "local" : "browser",
+      ),
+      started: performance.now(),
       telemetry: begin_activity("mesh.worker", {
         reason: user === "local" ? "local_worker" : "server_observed_browser",
         phase: "queued",
@@ -605,6 +630,7 @@ export class Production {
       row.idx,
     );
     try {
+      if (this.store.fresh) await this.sync.capacity(this.store.root, 1250000);
       const existing = this.store.inventory.get(code);
       if (existing?.status === "ready") {
         const bytes = await this.sync.read_bytes(
@@ -638,7 +664,9 @@ export class Production {
       }
       l.expected = existing?.sha256;
       if (this.store.inventory.windowed) return await this.prepareWindow(l);
-      const source = await l.telemetry.run(() => this.sync.read_tile(code));
+      const source = await l.telemetry.run(() =>
+        l.metrics.time("source_ms", () => this.sync.read_tile(code)),
+      );
       this.check(token, user);
       if (!source) throw Error("source unavailable");
       l.json = JSON.stringify(source);
@@ -662,6 +690,10 @@ export class Production {
         source_url: "/mesh-work/" + token + "/source",
       };
     } catch (e) {
+      if (["MESH_CAPACITY", "ENOSPC"].includes(e.code)) {
+        this.capacityStop();
+        throw e;
+      }
       if (this.leases.get(token) === l)
         this.retry(
           l,
@@ -672,6 +704,14 @@ export class Production {
         );
       throw e;
     }
+  }
+  capacityStop() {
+    if (!this.targets.config.paused)
+      this.targets.change({
+        action: "pause",
+        revision: this.targets.config.revision,
+      });
+    this.fail();
   }
   async describe(code, bytes) {
     const { metadata: m, raw_bytes } = this.store.inventory.windowed
@@ -734,6 +774,8 @@ export class Production {
     const l = this.check(token, user);
     if (l.committing) reject("commit in progress");
     l.committing = true;
+    if (l.prepared && user !== "local")
+      l.metrics.record("browser_turnaround_ms", performance.now() - l.prepared);
     l.telemetry?.event("result_received", { bytes: bytes.length });
     try {
       let result;
@@ -744,7 +786,10 @@ export class Production {
           user === "local" && l.localBuild?.compressed === bytes
             ? l.localBuild
             : await l.telemetry.run(() =>
-                compute_mesh({ operation: "verify", window: l.window, bytes }),
+                compute_mesh(
+                  { operation: "verify", window: l.window, bytes },
+                  l.metrics,
+                ),
               );
         if (!verified || !same_window(verified, l.metadata))
           reject("mesh validation failed", 422);
@@ -762,12 +807,15 @@ export class Production {
         result = await this.describe(l.row.code, bytes);
       else {
         const verified = await l.telemetry.run(() =>
-          compute_mesh({
-            operation: "verify",
-            json: l.json,
-            metadata: l.metadata,
-            bytes,
-          }),
+          compute_mesh(
+            {
+              operation: "verify",
+              json: l.json,
+              metadata: l.metadata,
+              bytes,
+            },
+            l.metrics,
+          ),
         );
         if (!verified) reject("mesh validation failed", 422);
         result = {
@@ -777,7 +825,9 @@ export class Production {
           ...verified,
         };
       }
+      const queued = performance.now();
       return await this.store.enqueue(async () => {
+        l.metrics.record("commit_wait_ms", performance.now() - queued);
         await l.telemetry.run(() =>
           publish(
             this.sync,
@@ -799,6 +849,7 @@ export class Production {
             true,
             l.window?.metadata,
             l.window ? () => this.check(token, user, l.row.code) : undefined,
+            l.metrics,
           ),
         );
         this.complete(l, "created", result);
@@ -806,9 +857,11 @@ export class Production {
       });
     } catch (e) {
       if (e.status === 422) {
+        l.metrics.count("rejected");
         l.committing = false;
-      } else if (e.code === "MESH_CAPACITY" || this.store.journal.failure)
-        this.fail();
+      } else if (["MESH_CAPACITY", "ENOSPC"].includes(e.code))
+        this.capacityStop();
+      else if (this.store.journal.failure) this.fail();
       else
         this.retry(
           l,
@@ -864,10 +917,13 @@ export class Production {
           if (task) {
             const l = this.check(task.token, "local");
             if (l.window) {
-              const built = await compute_mesh({
-                operation: "build",
-                window: l.window,
-              });
+              const built = await compute_mesh(
+                {
+                  operation: "build",
+                  window: l.window,
+                },
+                l.metrics,
+              );
               l.localBuild = {
                 ...built,
                 compressed: Buffer.from(built.compressed),
@@ -876,11 +932,14 @@ export class Production {
               return;
             }
             const compressed = Buffer.from(
-              await compute_mesh({
-                operation: "build",
-                json: l.json,
-                metadata: l.metadata,
-              }),
+              await compute_mesh(
+                {
+                  operation: "build",
+                  json: l.json,
+                  metadata: l.metadata,
+                },
+                l.metrics,
+              ),
             );
             await this.submit(task.token, "local", compressed);
           }

@@ -60,9 +60,9 @@ export default class MeshRepairs {
       code,
     ).changes;
   }
-  blocked(ownIntent) {
+  blocked(ownIntent, allowPaused = false) {
     const { store, targets } = this.p;
-    if (targets.config.paused) return "paused";
+    if (targets.config.paused && !allowPaused) return "paused";
     if (store.journal.failure) return "inventory_failed";
     const pending = store.journal.pending;
     if (

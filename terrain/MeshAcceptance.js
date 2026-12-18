@@ -1,3 +1,4 @@
+import { validate_window_mesh } from "@fracto/sdk/terrain/Validation.js";
 import { gunzipSync } from "node:zlib";
 import { decode_terrain_bytes_v2 } from "@fracto/sdk/terrain/MeshV2.js";
 import { same_window } from "@fracto/sdk/terrain/Dependencies.js";
@@ -75,11 +76,13 @@ function compare(level, code, contact, left, right, issue) {
 
 const counts = () => ({ expected: 0, compared: 0, missing: 0, mismatched: 0 });
 
-export async function audit_acceptance(p, id, on_issue) {
+export async function audit_acceptance(p, id, on_issue, freshLevel) {
   const { store, sync, db, ns } = p,
     index = store.window_index;
   const codes = index instanceof Set ? index : index.codes?.();
   if (!codes) reject("acceptance requires enumerable coverage");
+  const fresh = freshLevel !== undefined;
+  const selected = (code) => !fresh || code.length === freshLevel;
   const records = new SqliteCollection(db, "mesh-audit-" + ns + "-" + id);
   const levels = new Map(),
     issues = [];
@@ -114,10 +117,12 @@ export async function audit_acceptance(p, id, on_issue) {
     return levels.get(code.length);
   }
   function account(code, key) {
+    if (!selected(code)) return;
     level(code)[key]++;
     if (!index.has(code)) issue({ code, reason: "unindexed_" + key });
   }
   for (const row of store.inventory.entries()) {
+    if (!selected(row.short_code)) continue;
     account(row.short_code, "records");
     if (["stale", "invalid"].includes(row.status))
       level(row.short_code)[row.status]++;
@@ -137,6 +142,10 @@ export async function audit_acceptance(p, id, on_issue) {
       const { metadata, heights, validity } = await decode_terrain_bytes_v2(
         gunzipSync(bytes, { maxOutputLength: 4 * 1024 * 1024 }),
       );
+      if (fresh)
+        await validate_window_mesh(bytes, code, store, {
+          read_tile: sync.read_tile,
+        });
       value = {
         filename,
         metadata,
@@ -156,6 +165,8 @@ export async function audit_acceptance(p, id, on_issue) {
     cache.set(code, value);
     return value;
   }
+  if (fresh && (prior.length || records.size))
+    reject("Correction evidence requires migration audit");
   for (const pass of prior) {
     for (const [code, row] of pass) {
       if (!index.has(code)) issue({ code, reason: "prior_unindexed" });
@@ -188,6 +199,7 @@ export async function audit_acceptance(p, id, on_issue) {
     }
   }
   for (const code of codes) {
+    if (!selected(code)) continue;
     if (!/^[01][0-3]{1,33}$/.test(code) || !index.has(code))
       reject("invalid acceptance index");
     const stats = level(code);
@@ -205,8 +217,9 @@ export async function audit_acceptance(p, id, on_issue) {
         const key = source.short_code,
           sha = source.source_sha256;
         if (
-          records.get(key)?.source_sha256 !== sha ||
-          cp?.sources?.[key] !== sha ||
+          (!fresh &&
+            (records.get(key)?.source_sha256 !== sha ||
+              cp?.sources?.[key] !== sha)) ||
           store.journal.sources.get(ns + "/" + key) !== sha
         )
           issue({ code, reason: "source_identity", source: key });
@@ -229,19 +242,20 @@ export async function audit_acceptance(p, id, on_issue) {
         issue({ code, reason: "inventory_or_receipt" });
     }
     if (
-      !metadata ||
-      cp?.namespace !== ns ||
-      cp.short_code !== code ||
-      cp.level !== code.length ||
-      !["verified", "corrected", "regenerated"].includes(cp.outcome) ||
-      cp.reason ||
-      cp.published_sha256 !== sha ||
-      cp.target_sha256 !== sha ||
-      cp.source_sha256 !== metadata.source_sha256 ||
-      !same_window(cp, metadata)
+      !fresh &&
+      (!metadata ||
+        cp?.namespace !== ns ||
+        cp.short_code !== code ||
+        cp.level !== code.length ||
+        !["verified", "corrected", "regenerated"].includes(cp.outcome) ||
+        cp.reason ||
+        cp.published_sha256 !== sha ||
+        cp.target_sha256 !== sha ||
+        cp.source_sha256 !== metadata.source_sha256 ||
+        !same_window(cp, metadata))
     )
       issue({ code, reason: "checkpoint" });
-    await verifyOriginal(code, cp?.original_sha256, file);
+    if (!fresh) await verifyOriginal(code, cp?.original_sha256, file);
     for (const contact of contacts(code, index)) {
       const other = await load(contact.other);
       compare(
@@ -254,12 +268,18 @@ export async function audit_acceptance(p, id, on_issue) {
       );
     }
   }
+  if (
+    fresh &&
+    levels.get(freshLevel)?.indexed !== store.fresh.counts[freshLevel]
+  )
+    issue({ reason: "coverage_count" });
   if (!levels.size) issue({ reason: "empty_index" });
   for (const stats of levels.values()) {
     if (
-      ["files", "records", "receipts", "checkpoints"].some(
-        (key) => stats[key] !== stats.indexed,
-      )
+      (fresh
+        ? ["files", "records", "receipts"]
+        : ["files", "records", "receipts", "checkpoints"]
+      ).some((key) => stats[key] !== stats.indexed)
     )
       issue({ reason: "totals", level: stats.level });
   }
@@ -286,6 +306,11 @@ export async function audit_acceptance(p, id, on_issue) {
     issue({ reason: "outstanding", repairs, conflicts, open });
   return {
     id,
+    ...(fresh && {
+      scope: "fresh-level",
+      level: freshLevel,
+      missing_roots: store.fresh.missing_roots,
+    }),
     namespace: ns,
     passed: !failures,
     retired: false,

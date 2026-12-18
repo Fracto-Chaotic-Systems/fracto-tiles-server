@@ -1,3 +1,9 @@
+import {
+  ProductionMetrics,
+  monitorProduction,
+} from "../terrain/ProductionMetrics.js";
+import { freshRequest, freshStore } from "../terrain/FreshStore.js";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -148,6 +154,13 @@ test("work negotiation, unique sources, verified canonical publication and exact
   assert.equal(receipt.submitted_bytes, submitted.length);
   assert.equal(receipt.sha256, sha(stored));
   assert.equal(receipt.bytes, stored.length);
+  const browser = p
+    .overview()
+    .performance.streams.find((x) => x.worker === "browser");
+  assert.equal(browser.rejected, 1);
+  assert.equal(browser.created, 1);
+  assert.equal(browser.bytes, stored.length);
+  assert.ok(browser.timings.validate_ms.n >= 2);
   const target = await fixture(t);
   const receiver = new MeshReplication(
     target.production.sync,
@@ -703,4 +716,276 @@ test("a repair crossing another activation discards its stale lease and leaves t
   await finishLocal(p);
   assert.deepEqual(await file("02"), original);
   assert.equal(p.repairs.view().total, 0);
+});
+
+test("fresh release isolates legacy data, requires enrollment, and audits just the completed level", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "fresh-test-"));
+  const legacy = path.join(dir, "meshes"),
+    source = { source_generation: "test" };
+  const openLegacy = () =>
+    new MeshInventoryStore({
+      root: legacy,
+      backend: "sqlite",
+      source_identity: source,
+    }).initialize();
+  const previous = await openLegacy();
+  const oldSummary = previous.inventory.summary();
+  previous.journal.meta.set("rollback-test", "v1");
+  await previous.close();
+  const original = sha(
+    await fs.readFile(path.join(legacy, "inventory.sqlite")),
+  );
+  const getLevel = (n) => ({
+    columns: [
+      {
+        tiles: (n === 3 ? ["030", "031"] : ["0300"]).map((short_code) => ({
+          short_code,
+        })),
+      },
+    ],
+  });
+  const flag = "mesh-v2=" + "a".repeat(64) + ":3:4";
+  assert.equal(freshRequest([]), null);
+  assert.throws(() => freshRequest(["--" + flag, "--init-" + flag]));
+  assert.throws(() => freshRequest(["--" + flag.replace(":3:", ":2:")]));
+  const roster = path.join(dir, "members.json");
+  assert.throws(() => freshRequest(["--" + flag]), /roster/);
+  const init = freshRequest(["--init-" + flag]),
+    open = freshRequest(["--" + flag, "--mesh-roster=" + roster]);
+  const launch = (request, identity = source, data = getLevel) =>
+    freshStore(request, identity, data, legacy);
+  let store;
+  t.after(async () => {
+    if (store?.journal.db.isOpen) await store.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  await assert.rejects(launch(open));
+  store = await launch(init);
+  const id = store.levelPolicy.id;
+  const receipt = { ...store.fresh, server: id, paused: true };
+  assert.deepEqual(store.levelPolicy.levels, []);
+  assert.equal(store.inventory.summary().total, 0);
+  await store.close();
+  await assert.rejects(launch(init), { code: "EEXIST" });
+  await assert.rejects(launch({ ...open, release: "b".repeat(64) }), /changed/);
+  await assert.rejects(launch(open, { source_generation: "other" }), /changed/);
+  await assert.rejects(
+    launch(open, source, () => ({ columns: [] })),
+    /No indexed/,
+  );
+  const list = (entries) => fs.writeFile(roster, JSON.stringify(entries));
+  await list([receipt, { ...receipt, server: "other", source: "changed" }]);
+  await assert.rejects(launch(open), /roster/);
+  await list([receipt, receipt]);
+  await assert.rejects(launch(open), /membership/);
+  await list([{ ...receipt, server: "other" }]);
+  await assert.rejects(launch(open), /excludes/);
+  await list([receipt]);
+  store = await launch(open);
+  assert.equal(store.levelPolicy.id, id);
+  let changed = false;
+  const p = new Production(
+    new MeshFileSync({
+      inventory_store: store,
+      read_tile: () => (changed ? other : read_tile("02")),
+    }),
+    { localDelay: 0 },
+  );
+  const policy = store.levelPolicy;
+  assert.equal(p.targets.config.paused, true);
+  assert.deepEqual(
+    p.targets.config.targets.map((t) => [t.first, t.last]),
+    [[3, 3]],
+  );
+  assert.throws(() => p.enqueue(plan("030")), /assigned/);
+  // Simulate a grant from the existing membership controller.
+  const group_id = policy.state.group_id;
+  const membership_revision = "r1";
+  assert.throws(
+    () =>
+      policy.apply({
+        action: "configure",
+        group_id,
+        members: [id, "other"],
+        membership_revision,
+        peer_revision: "p1",
+      }),
+    /membership/,
+  );
+  policy.apply({
+    action: "configure",
+    group_id,
+    members: [id],
+    membership_revision,
+    peer_revision: "p1",
+  });
+  policy.apply({ action: "activate" });
+  const begin = {
+    action: "begin",
+    expected_revision: policy.state.revision,
+    request_id: "fresh-start",
+    membership_revision,
+  };
+  assert.throws(() => policy.apply({ ...begin, levels: [5] }), /assigned/);
+  policy.apply({ ...begin, levels: [3, 4] });
+  policy.apply({ action: "grant", id: begin.request_id, member: id });
+  policy.apply({ action: "commit", id: begin.request_id });
+  assert.equal(policy.permits(5), false);
+  assert.throws(() => p.enqueue(plan("030")), /paused/);
+  assert.throws(
+    () =>
+      p.targets.change({
+        revision: 0,
+        action: "add",
+        first: 3,
+        last: 5,
+        priority: "first",
+        region: null,
+      }),
+    /range/,
+  );
+  assert.equal((await p.migration.freshAcceptance(3)).passed, false);
+  p.targets.change({ revision: 0, action: "resume" });
+  await assert.rejects(p.migration.freshAcceptance(3), /Pause/);
+  p.enqueue(plan("030", "031"));
+  clearInterval(p.timer);
+  for (let i = 0; p.active && i < 6; i++) await p.tick();
+  assert.equal(p.active, null);
+  p.targets.change({ revision: 1, action: "pause" });
+  const { streams, coverage } = p.overview().performance;
+  const local = streams.find((s) => s.worker === "local");
+  assert.equal(local.created, 2);
+  for (const k of [
+    "compute_wait_ms",
+    "build_ms",
+    "gzip_ms",
+    "window_ms",
+    "commit_ms",
+    "publish_ms",
+  ])
+    assert.equal(local.timings[k].n, 2);
+  assert.equal(coverage[0].minutes, 0);
+  assert.equal(coverage[1].minutes, null);
+  const report = await p.migration.freshAcceptance(3);
+  assert.equal(report.passed, true, JSON.stringify(report.issues));
+  assert.ok(report.levels[0].edges.compared);
+  assert.equal(report.retired, false);
+  assert.equal((await p.migration.freshAcceptance(4)).passed, false);
+  changed = true;
+  assert.equal((await p.migration.freshAcceptance(3)).passed, false);
+  await store.close();
+  await list([receipt, { ...receipt, server: "added" }]);
+  await assert.rejects(launch(open), /changed/);
+  await list([receipt]);
+  store = await launch(open);
+  assert.equal(store.inventory.summary().ready, 2);
+  assert.equal(store.levelPolicy.id, id);
+  assert.equal(store.journal.meta.has("rollback-test"), false);
+  await store.close();
+  assert.equal(
+    sha(await fs.readFile(path.join(legacy, "inventory.sqlite"))),
+    original,
+  );
+  store = await openLegacy();
+  assert.equal(store.journal.meta.get("rollback-test"), "v1");
+  assert.deepEqual(store.inventory.summary(), oldSummary);
+  assert.equal(store.inventory.windowed, false);
+});
+
+test("bounded metrics roll over, separate workers, and forecast only with evidence", () => {
+  let now = 0;
+  const m = new ProductionMetrics(() => now),
+    l = m.stream(3, "local"),
+    b = m.stream(3, "browser");
+  m.resources = { free: 1000, reserve: 100 };
+  l.count("created", 100);
+  b.count("failed");
+  for (let i = 1; i <= 300; i++) l.record("build_ms", i);
+  now = 60000;
+  let snapshot = m.snapshot([{ level: 3, ready: 1 }], { 3: 20 });
+  assert.equal(snapshot.rate_1m, 0);
+  assert.equal(snapshot.rate_15m, 1);
+  assert.equal(snapshot.hours_to_reserve, 0.15);
+  assert.equal(snapshot.coverage[0].minutes, 19);
+  assert.deepEqual(snapshot.streams[0].timings.build_ms, {
+    n: 256,
+    median: 172,
+    p95: 288,
+    max: 300,
+  });
+  assert.equal(snapshot.streams[1].failed, 1);
+  now = 900000;
+  assert.deepEqual(m.snapshot().streams, []);
+  assert.equal(m.snapshot().hours_to_reserve, null);
+  b.count("created", 300);
+  assert.equal(m.snapshot().rate_15m, 1 / 15);
+});
+test("capacity failure stops publication and persists discovery pause", async (t) => {
+  const { production: p, store } = await fixture(t);
+  monitorProduction(p, () => ({ requests: 0 }));
+  p.sync.capacity = async () => {
+    throw Object.assign(Error("full"), { code: "MESH_CAPACITY" });
+  };
+  p.enqueue(plan("02"));
+  await p.tick();
+  assert.equal(p.active, null);
+  assert.equal(p.targets.state.get(p.ns).paused, true);
+  assert.equal(store.journal.pending.size, 0);
+  assert.equal(store.inventory.summary().ready, 0);
+  for (let i = 0; !p.metrics.resources && i < 50; i++) await delay(10);
+  assert.ok(p.overview().performance.resources.free >= 0);
+});
+
+test("tiles entry point initializes once without opening the legacy mesh tree or serving", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "fresh-cli-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const env = {
+    ...process.env,
+    FRACTO_TILE_INDEX_DIR: root,
+    FRACTO_TILE_DATA_DIR: root,
+    FRACTO_TILE_SOURCE_MODE: "remote-cache",
+    FRACTO_TILE_SOURCE_GENERATION: "fresh-test",
+    FRACTO_TELEMETRY_ENABLED: "false",
+  };
+  delete env.FRACTO_TILE_INDEX_GENERATION_DIR;
+  const directory = path.join(root, "manifest", "indexed");
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(
+    path.join(directory, "packet_manifest.json"),
+    JSON.stringify({ packet_files: ["level3.json"], tile_count: 1 }),
+  );
+  await fs.writeFile(
+    path.join(directory, "level3.json"),
+    JSON.stringify({
+      level: 3,
+      columns: [{ left: -1, tiles: [{ short_code: "030", bottom: 0.5 }] }],
+    }),
+  );
+  const run = (...args) =>
+    spawnSync(process.execPath, args, {
+      env,
+      encoding: "utf8",
+      cwd: path.resolve(import.meta.dirname, ".."),
+      timeout: 20000,
+    });
+  const build = run(
+    "--input-type=module",
+    "-e",
+    "import {build_tile_index_cache} from '@fracto/sdk/FractoTileIndexCache.js';build_tile_index_cache()",
+  );
+  assert.equal(build.status, 0, build.stderr);
+  const init = () =>
+    run("index.js", "--init-mesh-v2=" + "b".repeat(64) + ":3:3");
+  const result = init();
+  assert.equal(result.status, 0, result.stderr);
+  const evidence = JSON.parse(result.stdout.trim().split("\n").at(-1));
+  assert.equal(evidence.paused, true);
+  assert.match(evidence.namespace, /^[0-9a-f]{32}$/);
+  assert.equal(evidence.missing_roots.length, 31);
+  assert.ok(!evidence.missing_roots.includes("030"));
+  assert.deepEqual(evidence.counts, { 3: 1 });
+  assert.match(init().stderr, /EEXIST/);
+  await assert.rejects(fs.access(path.join(root, "meshes")), {
+    code: "ENOENT",
+  });
 });
