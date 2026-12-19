@@ -1,3 +1,10 @@
+import {
+  nextIndex,
+  probeLevel,
+  admitLevel,
+  verifyWindows,
+  flightBatch,
+} from "./FreshLevels.js";
 import { WINDOW_WORK_VERSION } from "@fracto/sdk/terrain/WindowWork.js";
 import express from "express";
 import { MAX_MESH_BYTES } from "./Sync.js";
@@ -113,6 +120,41 @@ export function work_routes(production, allowed, env = process.env) {
     res.locals.meshPrincipal = principal;
     next();
   });
+  if (production.store?.flight && production.migration) {
+    router.get(
+      "/next-index",
+      safe(() => nextIndex(production)),
+    );
+    for (const [route, run] of [
+      ["probe", probeLevel],
+      ["admit", admitLevel],
+      ["verify-windows", verifyWindows],
+      ["flight-batch", flightBatch],
+      [
+        "audit",
+        (p, level) => {
+          if (level !== p.store.fresh.last)
+            throw Object.assign(Error("Expected current level"), {
+              status: 400,
+            });
+          p.store.levelPolicy.require(level);
+          return p.migration.freshAcceptance(level);
+        },
+      ],
+    ])
+      router.post(
+        "/" + route,
+        express.json({ limit: "1kb" }),
+        safe((req) => {
+          const { level, ...extra } = req.body ?? {};
+          if (!Number.isInteger(level) || Object.keys(extra).length)
+            throw Object.assign(Error("Invalid level request"), {
+              status: 400,
+            });
+          return run(production, level);
+        }),
+      );
+  }
   // The lab operator may verify the bounded flight roots through the same
   // authenticated channel as queue controls. No arbitrary level or retirement.
   if (production.store?.fresh?.counts[3] && production.migration)
@@ -121,7 +163,9 @@ export function work_routes(production, allowed, env = process.env) {
       express.json({ limit: "1kb" }),
       safe((req) => {
         if (Object.keys(req.body ?? {}).length)
-          throw Object.assign(Error("Unexpected audit parameters"), { status: 400 });
+          throw Object.assign(Error("Unexpected audit parameters"), {
+            status: 400,
+          });
         production.store.levelPolicy.require(3);
         return production.migration.freshAcceptance(3);
       }),

@@ -96,11 +96,11 @@ async function http(t, production) {
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
-  return (route, method = "POST", body) =>
+  return (route, method = "POST", body, type = "application/octet-stream") =>
     fetch("http://127.0.0.1:" + server.address().port + "/mesh-work/" + route, {
       method,
       body,
-      headers: body ? { "Content-Type": "application/octet-stream" } : {},
+      headers: body ? { "Content-Type": type } : {},
     });
 }
 
@@ -718,7 +718,11 @@ test("a repair crossing another activation discards its stale lease and leaves t
   assert.equal(p.repairs.view().total, 0);
 });
 
-test("fresh release isolates legacy data, requires enrollment, and audits just the completed level", async (t) => {
+test("fresh release isolates legacy data, requires enrollment, and audits just the completed level", (t) =>
+  exerciseFresh(t, false));
+test("M3 adds one audited level atomically and preserves earlier meshes across restart", (t) =>
+  exerciseFresh(t, true));
+async function exerciseFresh(t, staged) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "fresh-test-"));
   const legacy = path.join(dir, "meshes"),
     source = { source_generation: "test" };
@@ -738,13 +742,15 @@ test("fresh release isolates legacy data, requires enrollment, and audits just t
   const getLevel = (n) => ({
     columns: [
       {
+        left: 0,
         tiles: (n === 3 ? ["030", "031"] : ["0300"]).map((short_code) => ({
           short_code,
+          bottom: 0,
         })),
       },
     ],
   });
-  const flag = "mesh-v2=" + "a".repeat(64) + ":3:4";
+  const flag = "mesh-v2=" + "a".repeat(64) + (staged ? ":3:3" : ":3:4");
   assert.equal(freshRequest([]), null);
   assert.throws(() => freshRequest(["--" + flag, "--init-" + flag]));
   assert.throws(() => freshRequest(["--" + flag.replace(":3:", ":2:")]));
@@ -827,7 +833,11 @@ test("fresh release isolates legacy data, requires enrollment, and audits just t
     membership_revision,
   };
   assert.throws(() => policy.apply({ ...begin, levels: [5] }), /assigned/);
-  policy.apply({ ...begin, levels: [3, 4] });
+  if (staged) {
+    assert.deepEqual(store.fresh.counts, { 3: 2 });
+    assert.throws(() => policy.apply({ ...begin, levels: [4] }), /assigned/);
+  }
+  policy.apply({ ...begin, levels: staged ? [3] : [3, 4] });
   policy.apply({ action: "grant", id: begin.request_id, member: id });
   policy.apply({ action: "commit", id: begin.request_id });
   assert.equal(policy.permits(5), false);
@@ -869,7 +879,14 @@ test("fresh release isolates legacy data, requires enrollment, and audits just t
   ])
     assert.equal(local.timings[k].n, 2);
   assert.equal(coverage[0].minutes, 0);
-  assert.equal(coverage[1].minutes, null);
+  if (staged) assert.equal(coverage.length, 1);
+  else assert.equal(coverage[1].minutes, null);
+  const request = (route, level) =>
+    post(route, "POST", JSON.stringify({ level }), "application/json");
+  if (staged) {
+    assert.equal((await request("probe", 4)).status, 409);
+    assert.equal((await request("audit", 4)).status, 400);
+  }
   const response = await post("audit-level-3");
   assert.equal(response.status, 200);
   const report = await response.json();
@@ -877,15 +894,81 @@ test("fresh release isolates legacy data, requires enrollment, and audits just t
   assert.equal(report.passed, true, JSON.stringify(report.issues));
   assert.ok(report.levels[0].edges.compared);
   assert.equal(report.retired, false);
-  assert.equal((await p.migration.freshAcceptance(4)).passed, false);
+  if (staged) {
+    const prior = store.inventory.get("030").sha256;
+    assert.equal((await request("probe", 5)).status, 400);
+    const index = await (await post("next-index", "GET")).json();
+    assert.equal(index.level, 4);
+    const proof = await (await request("probe", 4)).json();
+    assert.equal(proof.coverage, index.coverage);
+    const file = path.join(dir, "level-4.json");
+    await fs.writeFile(
+      file,
+      JSON.stringify({ members: [id], proof: { ...proof, windows: "bad" } }),
+    );
+    assert.equal((await request("admit", 4)).status, 409);
+    assert.equal(store.fresh.last, 3);
+    await fs.writeFile(file, JSON.stringify({ members: [id], proof }));
+    // Interrupt the second write: the point-in-time scope and queue must roll back together.
+    const set = p.targets.state.set;
+    p.targets.state.set = () => {
+      throw Error("injected target write failure");
+    };
+    try {
+      assert.equal((await request("admit", 4)).status, 503);
+      assert.equal(store.journal.meta.has("flight-levels"), false);
+      assert.equal(store.window_index.has("0300"), false);
+      assert.equal(p.targets.config.targets[0].first, 3);
+    } finally {
+      p.targets.state.set = set;
+    }
+    assert.equal((await request("admit", 4)).status, 200);
+    assert.equal(store.fresh.last, 4);
+    assert.equal(p.targets.config.paused, true);
+    assert.equal(p.targets.config.targets[0].first, 4);
+    assert.equal(policy.permits(4), false);
+    assert.equal(store.inventory.get("030").sha256, prior);
+    assert.equal((await request("admit", 4)).status, 400);
+    const next = {
+      ...begin,
+      expected_revision: policy.state.revision,
+      request_id: "grant4",
+      levels: [3, 4],
+    };
+    policy.apply(next);
+    policy.apply({ action: "grant", id: next.request_id, member: id });
+    policy.apply({ action: "commit", id: next.request_id });
+    assert.equal((await request("verify-windows", 4)).status, 200);
+    changed = true;
+    assert.equal((await request("verify-windows", 4)).status, 409);
+    changed = false;
+    p.targets.change({ revision: 3, action: "resume" });
+    assert.equal((await request("flight-batch", 4)).status, 200);
+    clearInterval(p.timer);
+    p.targets.change({ revision: 4, action: "pause" });
+    for (let i = 0; p.active && i < 6; i++) await p.tick();
+    const audit = await (await request("audit", 4)).json();
+    assert.equal(audit.passed, true, JSON.stringify(audit));
+    assert.equal(store.inventory.get("030").sha256, prior);
+  } else assert.equal((await p.migration.freshAcceptance(4)).passed, false);
   changed = true;
   assert.equal((await p.migration.freshAcceptance(3)).passed, false);
   await store.close();
   await list([receipt, { ...receipt, server: "added" }]);
   await assert.rejects(launch(open), /changed/);
   await list([receipt]);
+  if (staged)
+    await assert.rejects(
+      launch(open, source, (n) =>
+        n === 4
+          ? { columns: [{ tiles: [{ short_code: "0301" }] }] }
+          : getLevel(n),
+      ),
+      /coverage changed/,
+    );
   store = await launch(open);
-  assert.equal(store.inventory.summary().ready, 2);
+  assert.equal(store.inventory.summary().ready, staged ? 3 : 2);
+  assert.equal(store.fresh.last, 4);
   assert.equal(store.levelPolicy.id, id);
   assert.equal(store.journal.meta.has("rollback-test"), false);
   await store.close();
@@ -897,7 +980,7 @@ test("fresh release isolates legacy data, requires enrollment, and audits just t
   assert.equal(store.journal.meta.get("rollback-test"), "v1");
   assert.deepEqual(store.inventory.summary(), oldSummary);
   assert.equal(store.inventory.windowed, false);
-});
+}
 
 test("bounded metrics roll over, separate workers, and forecast only with evidence", () => {
   let now = 0;
@@ -995,4 +1078,79 @@ test("tiles entry point initializes once without opening the legacy mesh tree or
   await assert.rejects(fs.access(path.join(root, "meshes")), {
     code: "ENOENT",
   });
+});
+
+test("unassigned M3 witness admits matching levels with no output and checks every admission on restart", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "flight-witness-"));
+  const legacy = path.join(dir, "meshes"),
+    roster = path.join(dir, "roster.json");
+  const base = { first: 3, last: 3, release: "a".repeat(64) };
+  let store;
+  t.after(async () => {
+    if (store?.journal.db.isOpen) await store.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const index = { 3: ["031", "030"], 4: ["0300", "0301"], 5: ["03000"] };
+  const launch = (init) =>
+    freshStore(
+      { ...base, init, roster },
+      { source_generation: "test" },
+      (n) => {
+        assert.ok(index[n], "unadmitted higher levels are never read");
+        return {
+          columns: [{ tiles: index[n].map((short_code) => ({ short_code })) }],
+        };
+      },
+      legacy,
+    );
+  store = await launch(true);
+  const id = store.levelPolicy.id,
+    members = [id, "owner"].sort();
+  const entry = { ...store.fresh, paused: true };
+  await fs.writeFile(
+    roster,
+    JSON.stringify([
+      { ...entry, server: "owner" },
+      { ...entry, server: id },
+    ]),
+  );
+  await store.close();
+  index[3].reverse();
+  store = await launch(false);
+  const p = new Production(
+    new MeshFileSync({ inventory_store: store, read_tile: () => source }),
+  );
+  const policy = store.levelPolicy;
+  policy.apply({
+    action: "configure",
+    group_id: policy.state.group_id,
+    members,
+    membership_revision: "r",
+    peer_revision: "p",
+  });
+  policy.apply({ action: "activate" });
+  const request = await http(t, p);
+  for (const level of [4, 5]) {
+    const body = JSON.stringify({ level });
+    const proof = await (
+      await request("probe", "POST", body, "application/json")
+    ).json();
+    assert.equal(proof.count, index[level].length);
+    await fs.writeFile(
+      path.join(dir, "level-" + level + ".json"),
+      JSON.stringify({ proof, members }),
+    );
+    const result = await request("admit", "POST", body, "application/json");
+    assert.equal(result.status, 200);
+    assert.deepEqual(policy.levels, []);
+    assert.equal(store.inventory.summary().total, 0);
+    assert.equal(p.targets.config.paused, true);
+  }
+  await store.close();
+  index[4].reverse();
+  store = await launch(false);
+  assert.deepEqual(store.fresh.counts, { 3: 2, 4: 2, 5: 1 });
+  await store.close();
+  index[4][0] = "0310";
+  await assert.rejects(launch(false), /coverage changed/);
 });

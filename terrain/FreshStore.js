@@ -12,6 +12,7 @@ import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 import { terrain_namespace } from "@fracto/sdk/terrain/Cache.js";
 import { policy_members } from "@fracto/sdk/terrain/LevelAssignment.js";
+import { levelCodes, replayLevels } from "./FreshLevels.js";
 import { LevelPolicy } from "./LevelPolicy.js";
 
 // Never infer activation from environment, disk metadata or a previous launch.
@@ -44,23 +45,12 @@ export async function freshStore(
     hash = createHash("sha256"),
     counts = {};
   for (let n = first; n <= last; n++) {
-    const columns = getLevel(n)?.columns;
-    if (!Array.isArray(columns)) throw Error("Incomplete numerical index");
-    const before = codes.size;
-    for (const column of columns)
-      for (const { short_code: code } of column.tiles) {
-        if (
-          typeof code !== "string" ||
-          !/^[01][0-3]+$/.test(code) ||
-          code.length !== n ||
-          codes.has(code)
-        )
-          throw Error("Invalid numerical index");
-        codes.add(code);
-        hash.update(code + "\n");
-      }
-    counts[n] = codes.size - before;
-    if (!counts[n]) throw Error("No indexed tiles at level " + n);
+    const level = levelCodes(getLevel, n, first === 3 && last === 3);
+    for (const code of level) {
+      codes.add(code);
+      hash.update(code + "\n");
+    }
+    counts[n] = level.length;
   }
   const store = new MeshInventoryStore({
     root,
@@ -87,6 +77,7 @@ export async function freshStore(
   };
   const manifest = path.join(root, "fresh-v2.json");
   let members;
+  store.fresh = stamp;
   if (init) {
     await assert_mesh_capacity(path.dirname(root));
     await fs.mkdir(root);
@@ -138,13 +129,25 @@ export async function freshStore(
         !isDeepStrictEqual(meta.get("fresh-v2"), stamp)
       )
         throw Error("Wrong fresh inventory");
+      if (first === 3 && last === 3) {
+        store.flight = {
+          owner: roster[0].server,
+          dir: path.dirname(request.roster),
+          getLevel,
+        };
+        if (
+          meta.has("flight-owner") &&
+          meta.get("flight-owner") !== store.flight.owner
+        )
+          throw Error("Fresh owner changed");
+        replayLevels(store, meta.get("flight-levels") ?? [], codes);
+      }
     } finally {
       db.close();
     }
   }
   try {
     await store.initialize();
-    store.fresh = stamp;
     store.freshMembers = members;
     store.levelPolicy = new LevelPolicy(store);
     const targets = new SqliteCollection(store.journal.db, "mesh-targets"),
@@ -164,12 +167,17 @@ export async function freshStore(
       typeof config?.paused !== "boolean" ||
       !Array.isArray(config.targets) ||
       config.targets.some(
-        (t) => !counts[t.first] || !counts[t.last] || t.first > t.last,
+        (t) =>
+          !store.fresh.counts[t.first] ||
+          !store.fresh.counts[t.last] ||
+          t.first > t.last,
       )
     )
       throw Error("Missing or unbounded fresh targets");
     if (!init && !store.journal.meta.has("fresh-members"))
       store.journal.meta.set("fresh-members", members);
+    if (store.flight)
+      store.journal.meta.set("flight-owner", store.flight.owner);
     return store;
   } catch (error) {
     await store.close();

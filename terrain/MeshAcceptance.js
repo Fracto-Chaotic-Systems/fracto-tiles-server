@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { validate_window_mesh } from "@fracto/sdk/terrain/Validation.js";
 import { gunzipSync } from "node:zlib";
 import { decode_terrain_bytes_v2 } from "@fracto/sdk/terrain/MeshV2.js";
@@ -82,6 +83,8 @@ export async function audit_acceptance(p, id, on_issue, freshLevel) {
   const codes = index instanceof Set ? index : index.codes?.();
   if (!codes) reject("acceptance requires enumerable coverage");
   const fresh = freshLevel !== undefined;
+  const expected = store.fresh?.extensions?.find((e) => e.level === freshLevel);
+  const windows = expected && createHash("sha256");
   const selected = (code) => !fresh || code.length === freshLevel;
   const records = new SqliteCollection(db, "mesh-audit-" + ns + "-" + id);
   const levels = new Map(),
@@ -212,6 +215,7 @@ export async function audit_acceptance(p, id, on_issue, freshLevel) {
       stats.missing++;
       issue({ code, reason: "unavailable", error: file.error });
     } else {
+      windows?.update(code + " " + metadata.window_sha256 + "\n");
       // Agreement at the seam alone cannot detect different tone inputs.
       for (const source of [metadata, ...metadata.slots.filter(Boolean)]) {
         const key = source.short_code,
@@ -273,6 +277,8 @@ export async function audit_acceptance(p, id, on_issue, freshLevel) {
     levels.get(freshLevel)?.indexed !== store.fresh.counts[freshLevel]
   )
     issue({ reason: "coverage_count" });
+  if (windows && windows.digest("hex") !== expected.windows)
+    issue({ reason: "admitted_sources_changed" });
   if (!levels.size) issue({ reason: "empty_index" });
   for (const stats of levels.values()) {
     if (

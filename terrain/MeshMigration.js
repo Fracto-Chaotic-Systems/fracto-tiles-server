@@ -65,6 +65,10 @@ export default class MeshMigration {
     try {
       return await store.enqueue(async () => {
         check();
+        if (store.flight && level === store.fresh.last) {
+          store.flight.preview = null;
+          store.journal.meta.delete("flight-audit");
+        }
         const report = await audit_acceptance(
           this.p,
           "fresh-" + level,
@@ -72,6 +76,13 @@ export default class MeshMigration {
           level,
         );
         check();
+        if (report.passed && store.flight && level === store.fresh.last) {
+          store.journal.meta.set("flight-audit", {
+            level,
+            revision: store.inventory.revision,
+            coverage: store.fresh.coverage,
+          });
+        }
         return report;
       });
     } finally {

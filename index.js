@@ -195,6 +195,7 @@ app.get('/mesh-production', (req,res) => {
    res.set('Cache-Control', 'no-store').json({
       enabled: Boolean(production),
       fresh: mesh_inventory.fresh,
+      flight_preview: mesh_inventory.flight?.preview,
       allowed: Boolean(production?.browserLimit && principal),
       assigned_levels: mesh_inventory.levelPolicy.levels,
       assignment_pending: Boolean(mesh_inventory.levelPolicy.state.operation_id || mesh_inventory.levelPolicy.hold),
