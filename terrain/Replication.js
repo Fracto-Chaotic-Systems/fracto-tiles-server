@@ -42,16 +42,26 @@ function check(records, probe = false, version) {
 }
 
 export class MeshReplication {
-  constructor(sync, peers, production, now, defaults) {
+  constructor(sync, peers, production, now, defaults, flight) {
+    this.flight = flight;
     this.sync = sync;
     this.store = sync.store;
     this.production = production;
     this.yieldToDelivery = new Set();
-    this.queue = new ReplicationQueue(sync.store, peers, now, defaults);
+    this.queue = new ReplicationQueue(sync.store, peers, now, defaults, flight);
   }
   claim({ peer, reconcile }) {
     this.queue.check(peer);
     if (this.store.sync_owner) return { records: [] };
+    const identity = this.sync.identity();
+    if (this.flight) {
+      if (
+        this.flight.settings.direction !== "send" ||
+        !this.store.levelPolicy.permits(3)
+      )
+        return { records: [] };
+      identity.flight = this.flight.binding;
+    }
     // Slow polls and failed checks must always leave a turn for deliveries.
     const audit =
       !this.yieldToDelivery.delete(peer) &&
@@ -59,12 +69,16 @@ export class MeshReplication {
       this.queue.reconciliation.next(peer);
     if (audit) {
       this.yieldToDelivery.add(peer);
-      return { records: [], audit, identity: this.sync.identity() };
+      this.flight?.check(identity, audit.records, true);
+      return { records: [], audit, identity };
     }
-    return { ...this.queue.claim(peer), identity: this.sync.identity() };
+    const batch = this.queue.claim(peer);
+    this.flight?.check(identity, batch.records, true);
+    return { ...batch, identity };
   }
   async read({ peer, lease, records }) {
     check(records, false, this.sync.protocol_version);
+    this.flight?.check({ flight: this.flight.binding }, records, true);
     const files = [];
     for (const record of records) {
       const code = record.short_code;
@@ -154,7 +168,7 @@ export class MeshReplication {
     if (
       typeof data !== "string" ||
       data.length !== Math.ceil(record.bytes / 3) * 4 ||
-      (!this.store.inventory.windowed &&
+      ((this.flight || !this.store.inventory.windowed) &&
         !matches_peer_validation(
           validation,
           code,
@@ -239,6 +253,7 @@ export class MeshReplication {
       records = files.map((f) => f?.record);
     }
     check(records, probe, this.sync.protocol_version);
+    this.flight?.check(identity, records, false);
     const results = [];
     for (const [i, r] of records.entries()) {
       let status;

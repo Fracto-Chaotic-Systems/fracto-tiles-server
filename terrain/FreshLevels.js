@@ -101,11 +101,23 @@ function check(p) {
   )
     reject("Pause and drain the current flight level");
   const inv = store.inventory.summary();
+  const receiver = !owner && store.flight.replicationStatus?.().settings;
   if (
     inv.stale ||
     inv.invalid ||
     inv.total !== inv.ready ||
-    inv.ready !== grant.reduce((n, l) => n + s.counts[l], 0)
+    (owner
+      ? inv.ready !== grant.reduce((n, l) => n + s.counts[l], 0)
+      : inv.levels.some(
+          (row) =>
+            row.ready &&
+            !(
+              receiver?.direction === "receive" &&
+              row.level <= receiver.maxLevel &&
+              row.ready <= s.counts[row.level] &&
+              policy.hasClaim(row.level, store.flight.owner)
+            ),
+        ))
   )
     reject("Unexpected flight inventory");
   if (

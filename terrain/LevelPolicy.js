@@ -89,6 +89,17 @@ export class LevelPolicy {
       ? this.state.levels
       : [];
   }
+  hasClaim(level, owner) {
+    const row = this.sql
+      .prepare(
+        "SELECT operation FROM mesh_level_claims WHERE level=? AND owner=?",
+      )
+      .get(level, owner);
+    return (
+      !!row &&
+      this.participants.get(owner + ":" + row.operation)?.phase === "committed"
+    );
+  }
   permits(level) {
     return (
       this.levels.includes(level) &&

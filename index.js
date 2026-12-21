@@ -152,7 +152,7 @@ if (fresh) app.post('/internal/mesh-production/fresh-audit', require_internal_se
    catch (error) { res.status(error.status || 503).json({error:error.status ? error.message : 'Fresh audit unavailable'}) }
 })
 // Membership remains available. No inherited replication peers or legacy sessions.
-if (!fresh) app.use('/internal/mesh-sync', require_internal_service, create_mesh_file_sync_router({
+if (!fresh || mesh_inventory.flight) app.use('/internal/mesh-sync', require_internal_service, create_mesh_file_sync_router({
    inventory_store: mesh_inventory,
    production,
    has_active_jobs: terrain_cache.has_active_jobs,
@@ -196,6 +196,7 @@ app.get('/mesh-production', (req,res) => {
       enabled: Boolean(production),
       fresh: mesh_inventory.fresh,
       flight_preview: mesh_inventory.flight?.preview,
+      replication: mesh_inventory.flight?.replicationStatus?.(),
       allowed: Boolean(production?.browserLimit && principal),
       assigned_levels: mesh_inventory.levelPolicy.levels,
       assignment_pending: Boolean(mesh_inventory.levelPolicy.state.operation_id || mesh_inventory.levelPolicy.hold),

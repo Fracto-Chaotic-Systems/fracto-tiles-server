@@ -1,0 +1,78 @@
+import { isDeepStrictEqual as same } from "node:util";
+import {
+  MESH_BATCH_FILES,
+  mesh_sync_error as fail,
+} from "@fracto/sdk/terrain/SyncProtocol.js";
+import {
+  mesh_level_peers,
+  replication_peers,
+} from "@fracto/sdk/utils/SyncPeers.js";
+
+// A fresh store has no manual sharing surface. Only the paired flight
+// launcher supplies these settings, independently of legacy preferences.
+export function flightReplication(store, env) {
+  const { flight, fresh, freshMembers, levelPolicy: policy } = store;
+  const peers = replication_peers(env);
+  const peer = peers.keys().next().value;
+  const maxLevel = Number(env.FRACTO_MESH_REPLICA_MAX_LEVEL);
+  if (!flight || !env.FRACTO_MESH_FLIGHT_MEMBER) return;
+  const levels = mesh_level_peers(env);
+  if (
+    peers.size !== 1 ||
+    levels.size !== 1 ||
+    !levels.has(peer) ||
+    freshMembers.length !== 2 ||
+    env.FRACTO_MESH_FLIGHT_MEMBER !== policy.id ||
+    policy.state.group_id !== "flight-" + fresh.release ||
+    !Number.isInteger(maxLevel) ||
+    maxLevel < 3 ||
+    maxLevel > 34
+  )
+    throw Error("Invalid flight replication configuration");
+  const send = policy.id === flight.owner;
+  const binding = {
+    release: fresh.release,
+    owner: flight.owner,
+    replica: freshMembers.find((id) => id !== flight.owner),
+  };
+  const eligible = (code) =>
+    code.length <= maxLevel &&
+    !!store.fresh.counts[code.length] &&
+    store.window_index.has(code);
+  const check = (identity, records, outgoing) => {
+    if (
+      send !== outgoing ||
+      !same(identity?.flight, binding) ||
+      !policy.ready ||
+      policy.hold ||
+      policy.state.operation_id ||
+      policy.membership.blocked ||
+      !same(policy.state.members, freshMembers) ||
+      (!send && policy.state.levels.length) ||
+      !records.every(
+        ({ short_code: code }) =>
+          eligible(code) &&
+          (send
+            ? policy.permits(code.length)
+            : policy.hasClaim(code.length, flight.owner)),
+      )
+    )
+      throw fail("mesh_flight_mismatch", 409);
+  };
+  return {
+    peers,
+    peer,
+    binding,
+    eligible,
+    check,
+    settings: {
+      enabled: true,
+      direction: send ? "send" : "receive",
+      maxLevel,
+      batch: MESH_BATCH_FILES,
+      parallel: 2,
+      retry: 60,
+      revision: "flight",
+    },
+  };
+}

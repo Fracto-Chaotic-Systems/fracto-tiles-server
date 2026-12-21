@@ -11,7 +11,8 @@ import {
 // Connection-local triggers put the outbox entry in the same commit as the
 // durable validation receipt. Offline peers never participate in that commit.
 export class ReplicationQueue {
-  constructor(store, peers, now = Date.now, defaults) {
+  constructor(store, peers, now = Date.now, defaults, flight) {
+    this.flight = flight;
     this.store = store;
     this.db = store.journal.db;
     this.ns = store.inventory.namespace;
@@ -28,7 +29,11 @@ export class ReplicationQueue {
     this.settings = new ReplicationSettings(this, defaults ?? this.peers);
     this.db.function("replication_now", now);
     this.db.function("local_mesh_receipt", (code) =>
-      Number(!store.sync_owner && store.replicaCode !== code),
+      Number(
+        !store.sync_owner &&
+          store.replicaCode !== code &&
+          (!flight || flight.eligible(code)),
+      ),
     );
     for (const event of ["INSERT", "UPDATE"]) {
       this.db
@@ -48,6 +53,34 @@ export class ReplicationQueue {
          WHERE mesh_outbox.sha!=excluded.sha OR mesh_outbox.state='superseded';
        END;`);
     }
+    if (flight?.settings.direction === "send") this.seedRoots(flight.peer);
+  }
+  // The first flight predates the outbox. Probe at most 32 primary keys,
+  // preserving acknowledgements, conflicts, leases and retry deadlines.
+  seedRoots(peer) {
+    const remember = this.db.prepare(
+      "INSERT INTO mesh_publications(peer,ns,code,sha) VALUES(?,?,?,?) ON CONFLICT(peer,ns,code) DO UPDATE SET sha=excluded.sha WHERE sha!=excluded.sha",
+    );
+    const queue = this.db.prepare(
+      "INSERT INTO mesh_outbox(peer,ns,code,sha,state,due,attempts,updated) VALUES(?,?,?,?,'pending',?,0,?) ON CONFLICT(peer,ns,code) DO UPDATE SET sha=excluded.sha,state='pending',due=excluded.due,attempts=0,lease=NULL,detail=NULL,updated=excluded.updated WHERE mesh_outbox.sha!=excluded.sha OR mesh_outbox.state='superseded'",
+    );
+    const now = this.now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (let n = 0; n < 32; n++) {
+        const code = n.toString(4).padStart(3, "0");
+        if (!this.flight.eligible(code)) continue;
+        const r = this.store.inventory.get(code);
+        if (r?.status !== "ready" || !this.store.is_validated(code, r.sha256))
+          continue;
+        remember.run(peer, this.ns, code, r.sha256);
+        queue.run(peer, this.ns, code, r.sha256, now, now);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   check(peer) {
     if (!this.peers.has(peer)) throw fail("invalid_mesh_request", 403);
@@ -63,9 +96,9 @@ export class ReplicationQueue {
     const rows = this.db
       .prepare(
         `SELECT code,sha FROM mesh_outbox WHERE peer=? AND ns=? AND state='pending'
-      AND due<=? ORDER BY due,code LIMIT ?`,
+      AND due<=? AND length(code)<=? ORDER BY due,code LIMIT ?`,
       )
-      .all(peer, this.ns, now, settings.batch);
+      .all(peer, this.ns, now, settings.maxLevel ?? 34, settings.batch);
     if (!rows.length) return { records };
     const update = this.db.prepare(
       `UPDATE mesh_outbox SET state=?,lease=?,due=?,attempts=attempts+1,updated=? WHERE peer=? AND ns=? AND code=?`,

@@ -17,6 +17,7 @@ export class ReplicationSettings {
   }
   get(peer) {
     this.q.check(peer);
+    if (this.q.flight) return this.q.flight.settings;
     const enabled = this.defaults.has(peer);
     return (
       this.config.get(peer) ?? {
@@ -40,6 +41,7 @@ export class ReplicationSettings {
       .run(peer);
   }
   save({ peer, settings }) {
+    if (this.q.flight) throw fail("mesh_settings_managed", 403);
     const current = this.get(peer);
     if (
       !settings ||

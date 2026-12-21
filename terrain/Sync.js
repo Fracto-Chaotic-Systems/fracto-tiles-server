@@ -8,6 +8,7 @@ import {
   trace_methods,
   trace_activity,
 } from "@fracto/sdk/utils/TelemetryContext.js";
+import { flightReplication } from "./FlightReplication.js";
 import { MeshReplication } from "./Replication.js";
 import {
   replication_peers,
@@ -471,16 +472,24 @@ export function create_mesh_file_sync_router(options) {
   const router = express.Router(),
     sync = new MeshFileSync(options);
   router.use(express.json({ limit: "24mb" }));
-  const peers = options.replicationPeers ?? replication_candidates();
+  const store = sync.store;
+  const flight =
+    store.fresh && flightReplication(store, options.env ?? process.env);
+  if (store.fresh && !flight) return router;
+  const peers =
+    flight?.peers ?? options.replicationPeers ?? replication_candidates();
   if (peers.size) {
     const replication = new MeshReplication(
       sync,
       peers.keys(),
       options.production,
       undefined,
-      options.replicationPeers ?? replication_peers(),
+      flight?.peers ?? options.replicationPeers ?? replication_peers(),
+      flight,
     );
     const policy = replication.queue.settings;
+    if (flight)
+      store.flight.replicationStatus = () => policy.status(flight.peer);
     const incoming = (body, write, probe = false) => {
       policy.checkReceive(body.peer);
       return replication.receive(body, write, probe);
@@ -503,6 +512,7 @@ export function create_mesh_file_sync_router(options) {
       );
     }
   }
+  if (flight) return router;
   router.use("/paged-sessions", paged_mesh_router(sync));
   router.post(
     "/identity",

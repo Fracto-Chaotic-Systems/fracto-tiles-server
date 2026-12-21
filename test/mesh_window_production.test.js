@@ -21,7 +21,7 @@ import { cache_terrain_plan } from "@fracto/sdk/terrain/Cache.js";
 import { decode_terrain_gzip_v2 } from "@fracto/sdk/terrain/MeshV2.js";
 import { window_layout } from "@fracto/sdk/terrain/Window.js";
 import { TERRAIN_MESH_PROFILE_V2 } from "@fracto/sdk/terrain/Profile.js";
-import { MeshFileSync } from "../terrain/Sync.js";
+import { create_mesh_file_sync_router, MeshFileSync } from "../terrain/Sync.js";
 import { MeshReplication } from "../terrain/Replication.js";
 import { Production } from "../terrain/Production.js";
 import { work_routes } from "../terrain/WorkRoutes.js";
@@ -1153,4 +1153,226 @@ test("unassigned M3 witness admits matching levels with no output and checks eve
   await store.close();
   index[4][0] = "0310";
   await assert.rejects(launch(false), /coverage changed/);
+});
+
+test("paired flight backfills validated roots, resumes lost acknowledgements and streams new commits while the witness stays paused", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "flight-replication-"));
+  const roster = path.join(dir, "roster.json");
+  const release = "a".repeat(64),
+    group_id = "flight-" + release;
+  const stores = [];
+  t.after(async () => {
+    for (const s of stores) if (s.journal.db.isOpen) await s.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const open = async (name, init = false) => {
+    const s = await freshStore(
+      { init, release, first: 3, last: 3, roster },
+      { source_generation: "test" },
+      () => ({
+        columns: [
+          { tiles: ["030", "031"].map((short_code) => ({ short_code })) },
+        ],
+      }),
+      path.join(dir, name),
+    );
+    stores.push(s);
+    return s;
+  };
+  const receipts = [];
+  const prior = process.env.FRACTO_MESH_GROUP_ID;
+  try {
+    process.env.FRACTO_MESH_GROUP_ID = group_id;
+    for (const name of ["owner", "witness"]) {
+      const s = await open(name, true);
+      receipts.push({ ...s.fresh, paused: true, server: s.levelPolicy.id });
+      await s.close();
+    }
+  } finally {
+    if (prior === undefined) delete process.env.FRACTO_MESH_GROUP_ID;
+    else process.env.FRACTO_MESH_GROUP_ID = prior;
+  }
+  await fs.writeFile(roster, JSON.stringify(receipts));
+  const members = receipts.map((r) => r.server).sort();
+  const membership_revision = "r";
+  async function boot(name) {
+    const store = await open(name);
+    const policy = store.levelPolicy;
+    policy.apply({
+      action: "configure",
+      members,
+      group_id,
+      membership_revision,
+      peer_revision: "p",
+    });
+    policy.apply({ action: "activate" });
+    const p = new Production(
+      new MeshFileSync({ inventory_store: store, read_tile }),
+      { localDelay: 0 },
+    );
+    clearInterval(p.repairs.timer);
+    t.after(() => clearInterval(p.timer));
+    return { store, policy, p };
+  }
+  let a = await boot("owner");
+  const b = await boot("witness");
+  const {
+    operation: { operation },
+  } = a.policy.apply({
+    action: "begin",
+    levels: [3],
+    expected_revision: a.policy.state.revision,
+    request_id: "flight-test",
+    membership_revision,
+  });
+  for (const { policy } of [a, b]) {
+    policy.apply({ action: "reserve", operation });
+    a.policy.apply({ action: "grant", id: operation.id, member: policy.id });
+  }
+  a.policy.apply({ action: "commit", id: operation.id });
+  for (const { policy } of [a, b])
+    policy.apply({ action: "decision", operation, phase: "committed" });
+  async function produce(code) {
+    const { p } = a;
+    const change = (action) =>
+      p.targets.change({ revision: p.targets.config.revision, action });
+    change("resume");
+    p.enqueue(plan(code));
+    clearInterval(p.timer);
+    change("pause");
+    for (let i = 0; p.active && i < 6; i++) await p.tick();
+    assert.equal(a.store.is_validated(code), true);
+  }
+  const owner = "http://owner",
+    replica = "http://replica";
+  async function mount({ store, policy, p }, peer) {
+    const app = express();
+    const env = {
+      FRACTO_MESH_FLIGHT_MEMBER: policy.id,
+      FRACTO_MESH_REPLICA_MAX_LEVEL: "3",
+      FRACTO_MESH_LEVEL_PEERS: JSON.stringify([peer]),
+      FRACTO_MESH_REPLICATION_PEERS: JSON.stringify([peer]),
+      FRACTO_DATABASE_SYNC_PEERS: JSON.stringify({
+        [peer]: { endpoint: peer, token: "t".repeat(32) },
+      }),
+    };
+    app.use(
+      create_mesh_file_sync_router({
+        inventory_store: store,
+        production: p,
+        read_tile,
+        env,
+      }),
+    );
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    return async (route, body = {}, expected = 200) => {
+      const res = await fetch(
+        "http://127.0.0.1:" +
+          server.address().port +
+          "/" +
+          (route.startsWith("/") ? route.slice(1) : "replication/" + route),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ peer, ...body }),
+        },
+      );
+      const text = await res.text();
+      assert.equal(res.status, expected, text.slice(0, 200));
+      if (expected === 200) return JSON.parse(text);
+    };
+  }
+  await produce("030");
+  const receive = await mount(b, owner);
+  let send = await mount(a, replica);
+  await send("/sessions/start", {}, 404);
+  await send("save", {}, 403);
+  await receive("status", { peer: "http://outsider" }, 403);
+  const first = await send("claim");
+  assert.deepEqual(
+    first.records.map((r) => r.short_code),
+    ["030"],
+  );
+  const { identity } = first;
+  await receive(
+    "offer",
+    {
+      ...first,
+      identity: { ...identity, flight: { ...identity.flight, owner: "wrong" } },
+    },
+    409,
+  );
+  await receive(
+    "offer",
+    { ...first, records: [{ ...first.records[0], short_code: "0300" }] },
+    409,
+  );
+  await send("offer", first, 403);
+  await receive("offer", { ...first, peer: "http://outsider" }, 403);
+  b.policy.apply({ action: "hold" });
+  await receive("offer", first, 409);
+  b.policy.apply({ action: "activate" });
+  const offer = await receive("offer", first);
+  assert.equal(offer.results[0].status, "missing");
+  const { files } = await send("read", first);
+  await receive(
+    "receive",
+    {
+      identity,
+      files: [{ ...files[0], data: "AAAA" + files[0].data.slice(4) }],
+    },
+    422,
+  );
+  assert.equal(b.store.inventory.summary().total, 0);
+  await receive(
+    "receive",
+    { identity, files: [{ ...files[0], validation: null }] },
+    422,
+  );
+  const stored = await receive("receive", { identity, files });
+  assert.equal(stored.results[0].status, "stored");
+  assert.ok(b.store.is_validated("030", files[0].record.sha256));
+  assert.equal((await receive("claim")).records.length, 0);
+  // Simulate interrupted delivery before finish and expiry of the lease.
+  await a.store.close();
+  a = await boot("owner");
+  send = await mount(a, replica);
+  assert.deepEqual((await send("claim")).records, []);
+  a.store.journal.db.exec("UPDATE mesh_outbox SET due=0");
+  const retry = await send("claim");
+  const duplicate = await receive("offer", retry);
+  assert.equal(duplicate.results[0].status, "duplicate");
+  await send("finish", { lease: retry.lease, ...duplicate });
+  await produce("031");
+  const next = await send("claim");
+  assert.deepEqual(
+    next.records.map((r) => r.short_code),
+    ["031"],
+  );
+  const receipt = await receive("receive", {
+    identity,
+    ...(await send("read", next)),
+  });
+  assert.equal(receipt.results[0].status, "stored");
+  await send("finish", { lease: next.lease, ...receipt });
+  assert.deepEqual(b.policy.levels, []);
+  assert.equal(b.p.targets.config.paused, true);
+  assert.equal(b.store.inventory.summary().ready, 2);
+  assert.ok((await b.p.migration.freshAcceptance(3)).passed);
+  assert.equal(
+    b.store.journal.db.prepare("SELECT COUNT(*) n FROM mesh_outbox").get().n,
+    0,
+  );
+  await a.store.close();
+  a = await boot("owner");
+  send = await mount(a, replica);
+  assert.deepEqual((await send("claim")).records, []);
+  const { stats, settings } = await send("status");
+  assert.equal(settings.direction, "send");
+  assert.equal(stats.stored, 1);
+  assert.equal(stats.duplicates, 1);
+  assert.equal(stats.pending, 0);
+  assert.ok(stats.bytes > 0);
 });

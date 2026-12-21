@@ -90,7 +90,11 @@ export class Reconciliation {
     for (const code of codes) {
       const sha = candidates.get(code),
         delivery = this.delivery.get(peer, q.ns, code);
-      if (delivery?.state === "pending" || !q.store.is_validated(code, sha))
+      if (
+        (q.flight && !q.flight.eligible(code)) ||
+        delivery?.state === "pending" ||
+        !q.store.is_validated(code, sha)
+      )
         continue;
       const r = q.store.inventory.get(code);
       records.push({
