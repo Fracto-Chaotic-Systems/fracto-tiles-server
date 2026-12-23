@@ -49,7 +49,11 @@ export async function publish(
   guard();
   const sha = digest(bytes);
   await store.journal.append(
-    store.intent(code, window_record && { ...window_record, sha256: sha }),
+    store.intent(
+      code,
+      window_record && { ...window_record, sha256: sha },
+      validated && !store.replicaCode && !store.sync_owner,
+    ),
   );
   // A repair can be paused or lose ownership while its temporary file is
   // being flushed. Check the destination again before replacing it.
@@ -102,8 +106,8 @@ export async function publish(
           event,
           {
             type: "validated",
-            version: validation_version(event.record),
-            ...window_fields(event.record),
+            version: validation_version(event.record, store.inventory.profile),
+            ...window_fields(event.record, store.inventory.profile),
             namespace: store.inventory.namespace,
             short_code: code,
             sha256: sha,

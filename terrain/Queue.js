@@ -1,4 +1,4 @@
-import { window_layout } from "@fracto/sdk/terrain/Window.js";
+import { window_codec } from "@fracto/sdk/terrain/WindowCodec.js";
 import { same_window } from "@fracto/sdk/terrain/Dependencies.js";
 import { MeshFileSync } from "./Sync.js";
 import { publish } from "./Publication.js";
@@ -17,6 +17,7 @@ const snapshot = (job) => ({
   ...(job.boundary_policy && {
     boundary_policy: job.boundary_policy,
     namespace: job.namespace,
+    profile: job.profile,
     preview_sha256: job.preview_sha256,
   }),
   bailiwick_id: job.plan.bailiwick_id,
@@ -121,7 +122,8 @@ export function create_mesh_job_queue({
           const index = inventory_store.window_index;
           const codes = [
             code,
-            ...window_layout(code)
+            ...window_codec(inventory_store.inventory.profile)
+              .layout(code)
               .slots.filter(Boolean)
               .map((s) => s.short_code),
           ];
@@ -132,6 +134,9 @@ export function create_mesh_job_queue({
               return present;
             }),
             record: inventory_store.inventory.get(code),
+            ...(inventory_store.v3 && {
+              validated: inventory_store.is_validated(code),
+            }),
           };
         }
         if (request.action !== "commit")
@@ -142,6 +147,8 @@ export function create_mesh_job_queue({
           if (request.reuse) {
             const record = inventory_store.inventory.get(code);
             if (
+              (inventory_store.v3 &&
+                !inventory_store.is_validated(code, request.sha256)) ||
               record?.status !== "ready" ||
               request.sha256 !== record.sha256 ||
               !same_window(record, request)
@@ -295,6 +302,7 @@ export function create_mesh_job_queue({
         telemetry: begin_activity("mesh.queue", { phase: "queued" }),
         id: randomUUID(),
         identity,
+        profile: windowed ? inventory_store.inventory.profile : undefined,
         namespace: windowed ? inventory_store.inventory.namespace : undefined,
         boundary_policy: windowed
           ? inventory_store.inventory.profile.boundary_policy

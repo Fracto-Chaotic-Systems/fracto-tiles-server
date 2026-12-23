@@ -30,6 +30,13 @@ class Series {
       retries: 0,
       held: 0,
       rejected: 0,
+      source_reads: 0,
+      source_hits: 0,
+      source_shared: 0,
+      histogram_hits: 0,
+      histogram_misses: 0,
+      corner_hits: 0,
+      corner_misses: 0,
       bytes: 0,
     };
     let recent = 0;
@@ -101,6 +108,9 @@ export class ProductionMetrics {
       if (
         !Object.keys(row.timings).length &&
         !(
+          row.source_hits ||
+          row.source_reads ||
+          row.source_shared ||
           row.created ||
           row.failed ||
           row.retries ||
@@ -187,6 +197,7 @@ export function monitorProduction(p, cacheStats) {
         free,
         reserve,
         rss: process.memoryUsage.rss(),
+        peak_rss: process.resourceUsage().maxRSS * 1024,
         cpu_percent: (usage.user + usage.system) / Math.max(1, delta) / 10,
         timer_lag_ms: Math.max(0, delta - 5000),
         backlog,

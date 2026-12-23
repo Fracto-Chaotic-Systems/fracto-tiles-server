@@ -81,8 +81,9 @@ export function recovery_routes(production) {
 function claim_route(production, automate, allowed, env) {
   return safe(async (req, user, res) => {
     if (
-      production.store?.inventory?.windowed &&
-      req.query.work_version !== String(WINDOW_WORK_VERSION)
+      production.store?.v3 ||
+      (production.store?.inventory?.windowed &&
+        req.query.work_version !== String(WINDOW_WORK_VERSION))
     )
       throw Object.assign(Error("incompatible_mesh_worker"), { status: 409 });
     if (req.query.wait_ms === undefined)

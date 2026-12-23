@@ -253,6 +253,7 @@ test("endpoint uses only in-memory mesh lookups and sanitizes errors", () => {
         "inventory_revision",
         "inventory_epoch",
         "namespace",
+        "profile",
         "timings_ms",
         "uncovered_pixel_count",
         "width_px",

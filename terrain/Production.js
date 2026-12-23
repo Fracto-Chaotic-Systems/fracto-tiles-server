@@ -1,14 +1,10 @@
 import { ProductionMetrics } from "./ProductionMetrics.js";
-import { create_window_reader } from "@fracto/sdk/terrain/Window.js";
-import {
-  window_source_json,
-  WINDOW_WORK_VERSION,
-} from "@fracto/sdk/terrain/WindowWork.js";
+import { window_codec } from "@fracto/sdk/terrain/WindowCodec.js";
+import { window_source_json } from "@fracto/sdk/terrain/WindowWork.js";
 import {
   window_fields,
   same_window,
 } from "@fracto/sdk/terrain/Dependencies.js";
-import { decode_terrain_bytes_v2 } from "@fracto/sdk/terrain/MeshV2.js";
 import { gunzipSync } from "node:zlib";
 import { BrowserClaims } from "./BrowserClaims.js";
 import {
@@ -68,7 +64,22 @@ export class Production {
       !/^(?:[0-3]{2,34})?$/.test(browserPrefix)
     )
       throw Error("Invalid mesh rollout limits");
-    this.browserLimit = browserLimit;
+    this.browserLimit = this.store.v3 ? 0 : browserLimit;
+    if (this.store.v3) {
+      const invalidate = () => {
+        this.readerIndex = null;
+        this.readWindow = null;
+        for (const l of this.leases.values())
+          if (
+            l.window &&
+            !l.committing &&
+            !this.store.window_index.matches(l.row.code, l.metadata)
+          )
+            this.retry(l, "source_changed");
+      };
+      this.store.on("coverage", invalidate);
+      this.store.once("closing", () => this.store.off("coverage", invalidate));
+    }
     this.browserPrefix = browserPrefix;
     this.targets = new MeshTargets(this, getLevel);
     Object.assign(this, { now, leaseMs, localDelay });
@@ -79,7 +90,7 @@ export class Production {
  CREATE UNIQUE INDEX IF NOT EXISTS production_tokens ON production_tiles(token) WHERE token IS NOT NULL;`);
     if (this.store.inventory.windowed) {
       this.repairs = new MeshRepairs(this);
-      if (!this.store.migration_retired)
+      if (!this.store.v3 && !this.store.migration_retired)
         this.migration = new MeshMigration(this);
     } else this.recovery = new LegacyRecovery(sync);
     this.failures = new MeshFailures(this);
@@ -142,6 +153,7 @@ export class Production {
     const j = this.jobs.get(id);
     if (!j) return null;
     const { plan, telemetry_context: _traceContext, ...info } = j;
+    if (this.repairs) info.profile = this.store.inventory.profile;
     if (this.repairs)
       info.boundary_policy = this.store.inventory.profile.boundary_policy;
     return info;
@@ -510,14 +522,20 @@ export class Production {
     const index = this.store.window_index;
     if (this.readerIndex !== index) {
       this.readerIndex = index;
-      this.readWindow = create_window_reader({
+      this.readWindow = window_codec(this.store.inventory.profile).reader({
         source_generation: this.store.source_identity.source_generation,
         has: (code) => index.has(code),
         read_tile: (code) =>
           this.metrics
             .stream(code.length, "source")
             .time("source_ms", () => this.sync.read_tile(code)),
-        retain_json: true,
+        shared: this.store.v3,
+        retain_json: !this.store.v3,
+        expected_digest: this.store.v3
+          ? (code) => index.digest(code)
+          : undefined,
+        on_cache: (event, code) =>
+          this.metrics.stream(code.length, "source").count(event),
       });
     }
     const started = performance.now();
@@ -538,7 +556,7 @@ export class Production {
       scope: l.job.plan.region.scope,
       metadata: structuredClone(l.metadata),
       profile: this.store.inventory.profile,
-      work_version: WINDOW_WORK_VERSION,
+      work_version: window_codec(this.store.inventory.profile).work,
       source_sha256: l.sha,
       ...window_fields(l.metadata),
       expires: l.until,
@@ -548,6 +566,7 @@ export class Production {
     };
   }
   async claim(user, automate = false, scheduled = false) {
+    if (this.store.v3 && user !== "local") return null;
     // Immediate legacy requests cannot jump ahead of waiting browsers.
     if (user !== "local" && !scheduled && this.browserClaims.activeRequests) {
       // Legacy controllers may discover a batch for waiting operators, but the
@@ -644,6 +663,16 @@ export class Production {
           digest(bytes) !== existing.sha256
         )
           reject("inventory changed");
+        if (this.store.v3 && !this.store.is_validated(code, existing.sha256)) {
+          await this.sync.validate(code, bytes, {
+            short_code: code,
+            bytes: bytes.length,
+            sha256: existing.sha256,
+            status: "ready",
+            ...window_fields(existing, this.store.inventory.profile),
+          });
+          await this.store.confirm_validation(code, existing.sha256);
+        }
         const result = await this.describe(code, bytes);
         this.check(token, user);
         if (
@@ -715,7 +744,7 @@ export class Production {
   }
   async describe(code, bytes) {
     const { metadata: m, raw_bytes } = this.store.inventory.windowed
-      ? await decode_terrain_bytes_v2(
+      ? await window_codec(this.store.inventory.profile).decode(
           gunzipSync(bytes, { maxOutputLength: MAX_MESH_BYTES }),
         )
       : decode_terrain_mesh(bytes, false);
@@ -797,6 +826,14 @@ export class Production {
         bytes = Buffer.from(compressed);
         result = {
           ...stats,
+          ...(this.store.v3
+            ? {
+                profile: l.metadata.profile,
+                namespace: l.metadata.namespace,
+                source_generation: l.metadata.source_generation,
+                work_version: 3,
+              }
+            : {}),
           submitted_sha256,
           submitted_bytes,
           file: mesh_relative_path(l.row.code, this.store.layout),

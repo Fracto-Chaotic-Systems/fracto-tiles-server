@@ -1,0 +1,295 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual as same } from "node:util";
+import {
+  MESH_LAYOUT,
+  assert_mesh_capacity,
+} from "@fracto/sdk/terrain/Paths.js";
+import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
+import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
+import { terrain_namespace } from "@fracto/sdk/terrain/Cache.js";
+import { TERRAIN_MESH_PROFILE_V3 as profile } from "@fracto/sdk/terrain/Profile.js";
+import { policy_members } from "@fracto/sdk/terrain/LevelAssignment.js";
+import { create_window_reader_v3 } from "@fracto/sdk/terrain/Window.js";
+import { levelCodes } from "./FreshLevels.js";
+import { LevelPolicy } from "./LevelPolicy.js";
+
+const hash = (s) => createHash("sha256").update(s).digest("hex");
+const digest = (x) => hash(JSON.stringify(x));
+const valid = (x) => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
+const requireState = (value, reason) => {
+  if (!value) throw Error(reason);
+};
+export function parseV3(flag, rosters) {
+  const m =
+    /^--(init-)?mesh-v3=([a-f0-9]{64}):([a-f0-9-]{36}):([a-f0-9]{64}):([a-f0-9]{64}):3:5$/.exec(
+      flag,
+    );
+  requireState(
+    m &&
+      (m[1]
+        ? rosters.length === 0
+        : rosters.length === 1 && /^--mesh-roster=.+/.test(rosters[0])),
+    "invalid-v3-launch",
+  );
+  const request = {
+    version: 3,
+    init: !!m[1],
+    release: m[2],
+    run: m[3],
+    binding: m[4],
+    proof: m[5],
+    first: 3,
+    last: 5,
+    roster: rosters[0]?.slice("--mesh-roster=".length),
+  };
+  validate(request);
+  return request;
+}
+function validate(r) {
+  requireState(
+    r.version === 3 &&
+      typeof r.init === "boolean" &&
+      r.first === 3 &&
+      r.last === 5 &&
+      [r.release, r.binding, r.proof].every(valid) &&
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
+        r.run,
+      ),
+    "invalid-v3-request",
+  );
+}
+// G4 measured ~251 kB per output. Reserve the rounded worst-case compact
+// payload and gzip overhead, plus SQLite/WAL and temporary working space.
+// The retained v2 tree is already charged against available space.
+export function v3Budget(count) {
+  requireState(
+    Number.isSafeInteger(count) && count >= 1 && count <= 672,
+    "invalid-v3-count",
+  );
+  return {
+    outputs: count * 1250000,
+    sqlite: 256 * 1024 ** 2,
+    temporary: 2 * 1024 ** 3,
+  };
+}
+async function safe(file, dir = false) {
+  const st = await fs.lstat(file);
+  requireState(
+    (dir ? st.isDirectory() : st.isFile() && st.nlink === 1) &&
+      !st.isSymbolicLink(),
+    "unsafe-v3-path",
+  );
+}
+async function read(file) {
+  await safe(file);
+  return JSON.parse((await fs.readFile(file, "utf8")).replace(/^\uFEFF/, ""));
+}
+export async function capacityV3(root, count) {
+  const parent = path.dirname(root);
+  await safe(parent, true);
+  requireState((await fs.realpath(parent)) === parent, "unsafe-v3-parent");
+  const budget = v3Budget(count),
+    space = await fs.statfs(parent);
+  requireState(
+    !space.files || space.ffree >= count * 2 + 128,
+    "insufficient-v3-inodes",
+  );
+  await assert_mesh_capacity(
+    parent,
+    Object.values(budget).reduce((x, y) => x + y, 0),
+  );
+  return budget;
+}
+export async function probeV3(generation, getLevel, read_tile) {
+  const index = new Map(),
+    levels = [];
+  for (const level of [3, 4, 5]) {
+    const codes = levelCodes(getLevel, level),
+      present = new Set(codes);
+    const reader = create_window_reader_v3({
+      source_generation: generation,
+      has: (c) => present.has(c),
+      retain_json: false,
+      read_tile,
+    });
+    const windows = createHash("sha256");
+    for (const c of codes) {
+      const { metadata: m } = await reader(c);
+      index.set(c, m.source_sha256);
+      windows.update(c + " " + m.window_sha256 + "\n");
+    }
+    levels.push({
+      level,
+      count: codes.length,
+      coverage: hash(codes.join("\n") + "\n"),
+      windows: windows.digest("hex"),
+    });
+  }
+  const proof = digest({ profile, generation, levels });
+  return { index, levels, proof };
+}
+export async function freshV3(request, source, getLevel, legacy, read_tile) {
+  validate(request);
+  const root = path.resolve(legacy) + "-v3",
+    file = path.join(root, "fresh-v3.json");
+  const { release, run, binding, proof, init } = request;
+  const generation = source.source_generation;
+  const inputs = await probeV3(generation, getLevel, read_tile);
+  requireState(inputs.proof === proof, "changed-v3-inputs");
+  const identity = { source_generation: generation, terrain_profile: profile };
+  const ns = terrain_namespace(identity);
+  const seed = new Map([...inputs.index].filter(([c]) => c.length === 3));
+  const stamp = {
+    schema: 3,
+    profile,
+    namespace: ns,
+    release,
+    run,
+    binding,
+    proof,
+    source: generation,
+    layout: MESH_LAYOUT,
+    first: 3,
+    last: 3,
+    ceiling: 5,
+    counts: { 3: seed.size },
+    coverage: inputs.levels[0].coverage,
+    levels: inputs.levels,
+    missing_roots: Array.from({ length: 32 }, (_, i) =>
+      i.toString(4).padStart(3, "0"),
+    ).filter((c) => !seed.has(c)),
+  };
+  const options = {
+    root,
+    backend: "sqlite",
+    layout: MESH_LAYOUT,
+    source_identity: identity,
+    window_index: seed,
+  };
+  const group = "flight-" + release;
+  const targets = {
+    revision: 0,
+    paused: true,
+    targets: [{ id: "flight", first: 3, last: 3, region: null }],
+  };
+  const exists = await fs.lstat(root).then(
+    () => true,
+    (e) => {
+      if (e.code === "ENOENT") return false;
+      throw e;
+    },
+  );
+  if (request.existing) requireState(exists, "missing-v3-sibling");
+  if (init) await capacityV3(root, inputs.index.size);
+  else requireState(exists, "v3-not-initialized");
+  let members, owner, server;
+  if (exists) {
+    await safe(root, true);
+    requireState((await fs.realpath(root)) === root, "unsafe-v3-parent");
+    requireState(same(await read(file), stamp), "conflicting-v3-manifest");
+    const marker = await read(path.join(root, ".fracto-mesh-store.json"));
+    requireState(
+      marker.namespace_v3 === ns && marker.layout === MESH_LAYOUT,
+      "wrong-v3-marker",
+    );
+    for (const name of await fs.readdir(root)) {
+      requireState(
+        [
+          ".fracto-mesh-store.json",
+          "fresh-v3.json",
+          "inventory.sqlite",
+          "inventory.sqlite-wal",
+          "inventory.sqlite-shm",
+        ].includes(name),
+        "unexpected-v3-content",
+      );
+      await safe(path.join(root, name));
+    }
+    const dbFile = path.join(root, "inventory.sqlite");
+    await safe(dbFile);
+    const db = new DatabaseSync(dbFile, { readOnly: true });
+    try {
+      const meta = new SqliteCollection(db, "meta"),
+        local = new SqliteCollection(db, "mesh-production-settings").get(
+          "policy-v1",
+        );
+      server = local?.server_id;
+      requireState(
+        meta.get("schema") === 2 &&
+          same(meta.get("fresh-v3"), stamp) &&
+          server &&
+          local.group_id === group &&
+          local.levels.length === 0 &&
+          !local.operation_id &&
+          same(new SqliteCollection(db, "mesh-targets").get(ns), targets) &&
+          !db.prepare("SELECT 1 FROM meshes LIMIT 1").get() &&
+          !db.prepare("SELECT 1 FROM mesh_counts LIMIT 1").get() &&
+          !db
+            .prepare(
+              "SELECT 1 FROM inventory_values WHERE collection NOT IN ('meta','mesh-production-settings','mesh-targets') LIMIT 1",
+            )
+            .get(),
+        "invalid-v3-inventory",
+      );
+      if (init) requireState(!meta.has("fresh-members"), "already-activated");
+      else {
+        const roster = await read(request.roster);
+        requireState(
+          Array.isArray(roster) && roster.length === 2,
+          "invalid-v3-roster",
+        );
+        members = policy_members(
+          roster.map(({ server, paused, ...entry }) => {
+            requireState(
+              paused === true && same(stamp, entry),
+              "invalid-v3-receipt",
+            );
+            return server;
+          }),
+        );
+        owner = roster[0].server;
+        requireState(
+          members.length === 2 &&
+            members.includes(server) &&
+            (!meta.has("fresh-members") ||
+              (same(meta.get("fresh-members"), members) &&
+                meta.get("flight-owner") === owner)),
+          "changed-v3-roster",
+        );
+      }
+    } finally {
+      db.close();
+    }
+  }
+  if (request.inspectOnly) return null;
+  if (!exists) await fs.mkdir(root);
+  const store = new MeshInventoryStore(options);
+  try {
+    await store.initialize();
+    store.fresh = stamp;
+    store.freshMembers = members;
+    store.levelPolicy = new LevelPolicy(store, { group });
+    requireState(
+      store.inventory.namespace === ns &&
+        (!server || store.levelPolicy.id === server),
+      "changed-v3-identity",
+    );
+    if (!exists) {
+      new SqliteCollection(store.journal.db, "mesh-targets").set(ns, targets);
+      store.journal.meta.set("fresh-v3", stamp);
+      await fs.writeFile(file, JSON.stringify(stamp), { flag: "wx" });
+    }
+    if (!init) {
+      store.flight = { owner, dir: path.dirname(request.roster), getLevel };
+      store.journal.meta.set("flight-owner", owner);
+      store.journal.meta.set("fresh-members", members);
+    }
+    return store;
+  } catch (e) {
+    await store.close();
+    throw e;
+  }
+}

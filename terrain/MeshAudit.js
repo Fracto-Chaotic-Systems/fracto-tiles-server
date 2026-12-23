@@ -1,4 +1,4 @@
-import { create_window_reader } from "@fracto/sdk/terrain/Window.js";
+import { window_codec } from "@fracto/sdk/terrain/WindowCodec.js";
 import {
   window_fields,
   same_window,
@@ -57,7 +57,7 @@ async function verifyCurrent(store, code, bytes, metadata) {
     },
     {
       type: "validated",
-      version: WINDOW_VALIDATION_VERSION,
+      version: store.v3 ? 3 : WINDOW_VALIDATION_VERSION,
       short_code: code,
       namespace,
       sha256,
@@ -104,7 +104,7 @@ async function auditFile({ p, check, read, records }, code) {
       [...window.tiles].map(([key, tile]) => [key, tile.source_sha256]),
     );
     for (const [key, sha] of Object.entries(sources))
-      if (row.sources?.[key] && row.sources[key] !== sha) {
+      if (!store.v3 && row.sources?.[key] && row.sources[key] !== sha) {
         await quarantine(store, code);
         return save("held", "source_changed");
       }
@@ -211,7 +211,7 @@ async function auditFile({ p, check, read, records }, code) {
 function session(p, id, check) {
   const { store, db } = p;
   const records = new SqliteCollection(db, "mesh-audit-" + p.ns + "-" + id);
-  const read = create_window_reader({
+  const read = window_codec(store.inventory.profile).reader({
     source_generation: store.source_identity.source_generation,
     has: (code) => store.window_index.has(code),
     read_tile: (code) => p.sync.read_tile(code),

@@ -1,6 +1,6 @@
 import { gunzipSync } from "node:zlib";
 import { decode_mesh_attributes } from "@fracto/sdk/terrain/Decode.js";
-import { decode_terrain_bytes_v2 } from "@fracto/sdk/terrain/MeshV2.js";
+import { window_codec } from "@fracto/sdk/terrain/WindowCodec.js";
 import { encode_window_mesh } from "@fracto/sdk/terrain/Cache.js";
 
 // Frozen here so the maintenance reader survives a production profile switch.
@@ -23,12 +23,13 @@ const types = {
   iterations: Float64Array,
 };
 
-async function original(bytes) {
+async function original(bytes, profile) {
   const limit = 4 * 1024 * 1024;
   if (bytes.length > limit) throw Error("Oversized mesh");
   const raw = gunzipSync(bytes, { maxOutputLength: limit });
   if (raw.length < 16 || raw.readUInt32LE(8) > 65536)
     throw Error("Invalid mesh header");
+  if (profile?.version === 3) return window_codec(profile).decode(raw);
   try {
     const mesh = decode_mesh_attributes(raw, v1, types);
     if (
@@ -46,7 +47,7 @@ async function original(bytes) {
     return mesh;
   } catch (error) {
     if (error.code !== "MESH_STALE") throw error;
-    return decode_terrain_bytes_v2(raw);
+    return window_codec().decode(raw);
   }
 }
 
@@ -54,7 +55,7 @@ async function compare(bytes, window) {
   if (!bytes) return "absent";
   let mesh;
   try {
-    mesh = await original(bytes);
+    mesh = await original(bytes, window.metadata.profile);
   } catch {
     return "unreadable";
   }

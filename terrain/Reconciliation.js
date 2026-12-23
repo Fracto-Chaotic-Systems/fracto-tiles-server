@@ -98,7 +98,7 @@ export class Reconciliation {
         continue;
       const r = q.store.inventory.get(code);
       records.push({
-        ...window_fields(r),
+        ...window_fields(r, q.store.inventory.profile),
         short_code: code,
         status: "ready",
         sha256: sha,

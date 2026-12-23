@@ -87,7 +87,8 @@ function compute_observed(task, metrics) {
             performance.now() - start,
           );
           for (const [stage, ms] of Object.entries(timing || {}))
-            metrics?.record(stage, ms);
+            if (stage.endsWith("_ms")) metrics?.record(stage, ms);
+            else metrics?.count?.(stage, 0, ms);
           cleanup();
           if (error)
             reject(Object.assign(Error(error), { code: error, status: 422 }));

@@ -91,7 +91,11 @@ const mesh_source_identity = {
    source_generation: process.env.FRACTO_TILE_SOURCE_GENERATION || 'remote-default',
 }
 const mesh_inventory = fresh ? await freshStore(fresh, mesh_source_identity,
-   level => FractoIndexedTiles.get_set_level('indexed', level)) : await new MeshInventoryStore({
+   level => FractoIndexedTiles.get_set_level('indexed', level), undefined,
+   async code => {
+      try { return await FractoTileCache.get_tile(code) }
+      finally { FractoTileCache.release_tile(code) }
+   }) : await new MeshInventoryStore({
    source_identity: mesh_source_identity,
    backend: 'sqlite',
    window_index: TERRAIN_MESH_PROFILE.version === 2
@@ -147,7 +151,7 @@ if (production) app.post('/internal/mesh-production/drain',require_internal_serv
 const terrain_cache = create_terrain_cache_handlers({production, source_identity: mesh_source_identity, inventory_store: mesh_inventory})
 const handle_mesh = create_mesh_handler({root: mesh_inventory.root, source_identity: mesh_source_identity, inventory_store: mesh_inventory})
 app.post('/internal/mesh-sync/levels', require_internal_service, express.json({limit:'64kb'}), level_handler(mesh_inventory.levelPolicy, terrain_cache.has_active_jobs, production))
-if (fresh) app.post('/internal/mesh-production/fresh-audit', require_internal_service, express.json({limit:'1kb'}), async (req,res) => {
+if (fresh && !mesh_inventory.v3) app.post('/internal/mesh-production/fresh-audit', require_internal_service, express.json({limit:'1kb'}), async (req,res) => {
    try { res.json(await production.migration.freshAcceptance(req.body?.level)) }
    catch (error) { res.status(error.status || 503).json({error:error.status ? error.message : 'Fresh audit unavailable'}) }
 })
@@ -195,6 +199,7 @@ app.get('/mesh-production', (req,res) => {
    res.set('Cache-Control', 'no-store').json({
       enabled: Boolean(production),
       fresh: mesh_inventory.fresh,
+      ...(fresh && {v3_preparation: 1}),
       flight_preview: mesh_inventory.flight?.preview,
       replication: mesh_inventory.flight?.replicationStatus?.(),
       allowed: Boolean(production?.browserLimit && principal),

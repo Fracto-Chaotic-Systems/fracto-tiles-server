@@ -12,19 +12,18 @@ import {
 import { prepare_sharing_record } from "./SharingValidation.js";
 import { stable_json } from "@fracto/sdk/terrain/Identity.js";
 
-const wire = (row) => {
-  if (!row) throw fail("mesh_snapshot_changed");
-  return {
-    short_code: row.short_code,
-    sha256: row.sha256,
-    bytes: row.compressed_bytes,
-    status: row.status,
-    ...window_fields(row),
-  };
-};
-
 /** Reservations protect an indexed catalog; only a single bounded page is retained. */
 export class PagedMeshSessions {
+  wire(row) {
+    if (!row) throw fail("mesh_snapshot_changed");
+    return {
+      short_code: row.short_code,
+      sha256: row.sha256,
+      bytes: row.compressed_bytes,
+      status: row.status,
+      ...window_fields(row, this.store.inventory.profile),
+    };
+  }
   constructor(sync) {
     this.sync = sync;
     this.store = sync.store;
@@ -172,7 +171,7 @@ export class PagedMeshSessions {
             const trusted = this.store.is_validated(row.short_code);
             s.counts.trusted += Number(trusted);
             s.counts.unverified += Number(!trusted && row.status !== "invalid");
-            records.push(wire(row));
+            records.push(this.wire(row));
             s.files_checked++;
             continue;
           }
@@ -188,7 +187,7 @@ export class PagedMeshSessions {
             s.counts[key] += Number(Boolean(result[key]));
           const current = this.store.inventory.get(row.short_code);
           if (!current) throw fail("mesh_snapshot_changed");
-          records.push(wire(current));
+          records.push(this.wire(current));
           s.files_checked++;
           s.expected_revision = this.store.inventory.revision;
         }
@@ -238,7 +237,7 @@ export class PagedMeshSessions {
   }
   async prepare_record(session, code, record) {
     await this.store.enqueue(() => this.store.observe_file(code, false, false));
-    const current = wire(this.store.inventory.get(code)),
+    const current = this.wire(this.store.inventory.get(code)),
       expected = stable_json(record);
     const cached = session.last_prepare;
     if (
@@ -251,7 +250,7 @@ export class PagedMeshSessions {
     const result = await prepare_sharing_record(this.sync, code);
     if (result.reason === "mesh_source_unavailable") throw fail(result.reason);
     const response = {
-      record: wire(this.store.inventory.get(code)),
+      record: this.wire(this.store.inventory.get(code)),
       trusted: Boolean(result.trusted),
       verified: Boolean(result.verified),
       recovered: Boolean(result.recovered),
@@ -296,7 +295,7 @@ export class PagedMeshSessions {
             (item) =>
               stable_json(item.record) ===
               stable_json(
-                wire(this.store.inventory.get(item.record.short_code)),
+                this.wire(this.store.inventory.get(item.record.short_code)),
               ),
           )
         )

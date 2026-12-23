@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import { validate_window_mesh } from "@fracto/sdk/terrain/Validation.js";
 import { gunzipSync } from "node:zlib";
-import { decode_terrain_bytes_v2 } from "@fracto/sdk/terrain/MeshV2.js";
+import { window_codec } from "@fracto/sdk/terrain/WindowCodec.js";
 import { same_window } from "@fracto/sdk/terrain/Dependencies.js";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 import { digest, reject } from "./Publication.js";
 
 // Walk physical placements independently of the producer's slot layout.
 // Right and the three downward directions visit each unordered pair once.
-function* contacts(code, index) {
+export function* contacts(code, index) {
   const width = 2 ** code.length;
   let x = 0,
     y = 0;
@@ -41,7 +41,7 @@ function* contacts(code, index) {
   }
 }
 
-function compare(level, code, contact, left, right, issue) {
+export function compare(level, code, contact, left, right, issue) {
   const { other, x, row, dx, dy, mirror, flipped } = contact;
   const diagonal = dx && dy;
   const stats = diagonal ? level.corners : level.edges;
@@ -82,10 +82,11 @@ export async function audit_acceptance(p, id, on_issue, freshLevel) {
     index = store.window_index;
   const codes = index instanceof Set ? index : index.codes?.();
   if (!codes) reject("acceptance requires enumerable coverage");
-  const fresh = freshLevel !== undefined;
+  const fresh = store.v3 || freshLevel !== undefined;
   const expected = store.fresh?.extensions?.find((e) => e.level === freshLevel);
   const windows = expected && createHash("sha256");
-  const selected = (code) => !fresh || code.length === freshLevel;
+  const selected = (code) =>
+    freshLevel === undefined || code.length === freshLevel;
   const records = new SqliteCollection(db, "mesh-audit-" + ns + "-" + id);
   const levels = new Map(),
     issues = [];
@@ -142,10 +143,10 @@ export async function audit_acceptance(p, id, on_issue, freshLevel) {
     try {
       const filename = await sync.filename(code);
       const bytes = await sync.read_bytes(filename);
-      const { metadata, heights, validity } = await decode_terrain_bytes_v2(
-        gunzipSync(bytes, { maxOutputLength: 4 * 1024 * 1024 }),
-      );
-      if (fresh)
+      const { metadata, heights, validity } = await window_codec(
+        store.inventory.profile,
+      ).decode(gunzipSync(bytes, { maxOutputLength: 4 * 1024 * 1024 }));
+      if (fresh || store.v3)
         await validate_window_mesh(bytes, code, store, {
           read_tile: sync.read_tile,
         });
@@ -224,7 +225,9 @@ export async function audit_acceptance(p, id, on_issue, freshLevel) {
           (!fresh &&
             (records.get(key)?.source_sha256 !== sha ||
               cp?.sources?.[key] !== sha)) ||
-          store.journal.sources.get(ns + "/" + key) !== sha
+          (store.v3
+            ? index.digest(key)
+            : store.journal.sources.get(ns + "/" + key)) !== sha
         )
           issue({ code, reason: "source_identity", source: key });
       }
@@ -274,6 +277,7 @@ export async function audit_acceptance(p, id, on_issue, freshLevel) {
   }
   if (
     fresh &&
+    !store.v3 &&
     levels.get(freshLevel)?.indexed !== store.fresh.counts[freshLevel]
   )
     issue({ reason: "coverage_count" });
@@ -310,12 +314,14 @@ export async function audit_acceptance(p, id, on_issue, freshLevel) {
     .get(ns).n;
   if (repairs || conflicts || open)
     issue({ reason: "outstanding", repairs, conflicts, open });
+  if (store.v3 && store.window_index !== index)
+    issue({ reason: "snapshot_changed" });
   return {
     id,
     ...(fresh && {
-      scope: "fresh-level",
+      scope: store.v3 ? "v3-snapshot" : "fresh-level",
       level: freshLevel,
-      missing_roots: store.fresh.missing_roots,
+      missing_roots: store.fresh?.missing_roots,
     }),
     namespace: ns,
     passed: !failures,

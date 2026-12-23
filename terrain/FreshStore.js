@@ -1,3 +1,4 @@
+import { freshV3, parseV3 } from "./FreshV3.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -17,9 +18,11 @@ import { LevelPolicy } from "./LevelPolicy.js";
 
 // Never infer activation from environment, disk metadata or a previous launch.
 export function freshRequest(args) {
-  const flags = args.filter((a) => /^--(?:init-)?mesh-v2/.test(a));
+  const flags = args.filter((a) => /^--(?:init-)?mesh-v/.test(a));
   const rosters = args.filter((a) => a.startsWith("--mesh-roster"));
   if (!flags.length && !rosters.length) return null;
+  if (flags.length === 1 && /^--(?:init-)?mesh-v3/.test(flags[0]))
+    return parseV3(flags[0], rosters);
   const m = /^--(init-)?mesh-v2=([a-f0-9]{64}):(\d{1,2}):(\d{1,2})$/.exec(
     flags[0],
   );
@@ -38,7 +41,12 @@ export async function freshStore(
   source_identity,
   getLevel,
   legacy = MESH_DIRECTORY,
+  read_tile,
 ) {
+  if (request.version === 3)
+    return freshV3(request, source_identity, getLevel, legacy, read_tile);
+  if (request.version !== undefined && request.version !== 2)
+    throw Error("Invalid fresh profile");
   const { init, release, first, last } = request;
   const root = path.resolve(legacy) + "-v2";
   const codes = new Set(),

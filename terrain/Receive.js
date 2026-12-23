@@ -150,8 +150,8 @@ async function receive_observed(sync, transfers) {
           events.push({
             type: "validated",
             short_code: file.code,
-            version: validation_version(record),
-            ...window_fields(record),
+            version: validation_version(record, store.inventory.profile),
+            ...window_fields(record, store.inventory.profile),
             namespace: store.inventory.namespace,
             sha256: file.record.sha256,
           });

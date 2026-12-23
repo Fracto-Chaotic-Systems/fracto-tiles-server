@@ -128,7 +128,13 @@ export class MeshReplication {
     this.store.assert_window(code, record);
     if (this.busy(code)) return "retry";
     const current = this.store.inventory.get(code);
-    if (!current) return "missing";
+    if (
+      !current ||
+      (this.store.v3 &&
+        current.status === "stale" &&
+        current.namespace === this.store.inventory.namespace)
+    )
+      return "missing";
     if (
       current.status !== "ready" ||
       !same_window(current, record) ||
@@ -204,6 +210,24 @@ export class MeshReplication {
         // Under the owner queue, reconcile a missing path or interrupted
         // receipt only for the expected checksum. Never replace other bytes.
         const existing = this.store.inventory.get(code);
+        if (
+          this.store.v3 &&
+          existing?.status === "stale" &&
+          existing.namespace === this.store.inventory.namespace
+        ) {
+          await publish(
+            this.sync,
+            code,
+            bytes,
+            existing.sha256,
+            () => {
+              if (this.busy(code)) throw fail("mesh_jobs_active");
+            },
+            true,
+            metadata,
+          );
+          return "stored";
+        }
         if (this.busy(code) || (existing && existing.sha256 !== record.sha256))
           return "retry";
         try {

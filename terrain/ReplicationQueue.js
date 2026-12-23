@@ -53,6 +53,26 @@ export class ReplicationQueue {
          WHERE mesh_outbox.sha!=excluded.sha OR mesh_outbox.state='superseded';
        END;`);
     }
+    if (store.v3) {
+      this.db
+        .exec(`CREATE TEMP TRIGGER v3_invalidate AFTER DELETE ON main.inventory_values WHEN OLD.collection='validations'
+        BEGIN
+          UPDATE mesh_outbox SET state='superseded',lease=NULL,due=0
+          WHERE ns=json_extract(OLD.value,'$.namespace') AND code=OLD.key AND sha=json_extract(OLD.value,'$.sha256');
+        END;`);
+      // Replay only owner commits recovered before the connection-local triggers existed.
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.db
+          .exec(`UPDATE inventory_values SET value=value WHERE collection='validations'
+           AND key IN (SELECT key FROM inventory_values WHERE collection='recovered-outbox')
+           AND json_extract(value,'$.sha256')=(SELECT r.value FROM inventory_values r WHERE r.collection='recovered-outbox' AND r.key=inventory_values.key);
+           DELETE FROM inventory_values WHERE collection='recovered-outbox'; COMMIT;`);
+      } catch (e) {
+        this.db.exec("ROLLBACK");
+        throw e;
+      }
+    }
     if (flight?.settings.direction === "send") this.seedRoots(flight.peer);
   }
   // The first flight predates the outbox. Probe at most 32 primary keys,
@@ -115,7 +135,7 @@ export class ReplicationQueue {
         if (bytes + r.compressed_bytes > MESH_BATCH_BYTES) break;
         bytes += r.compressed_bytes;
         records.push({
-          ...window_fields(r),
+          ...window_fields(r, this.store.inventory.profile),
           short_code: code,
           status: "ready",
           bytes: r.compressed_bytes,
@@ -171,6 +191,8 @@ export class ReplicationQueue {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const r of results) {
+        if (this.store.v3 && !this.store.is_validated(r.code, r.sha256))
+          continue;
         const state =
           r.status === "retry"
             ? "pending"

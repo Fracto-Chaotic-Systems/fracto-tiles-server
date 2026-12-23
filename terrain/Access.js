@@ -7,6 +7,23 @@ export function create_mesh_handler(options = {}) {
   return async (req, res) => {
     if (!/^[0-3]{2,34}$/.test(req.params.short_code || ""))
       return res.status(400).json({ error: "Invalid mesh short code" });
+    const matches = () => {
+      const q = req.query ?? {};
+      if (
+        !inventory_store ||
+        !["namespace", "profile", "epoch", "revision"].some((k) => k in q)
+      )
+        return true;
+      const inv = inventory_store.inventory;
+      return (
+        q.namespace === inv.namespace &&
+        q.profile === String(inv.profile.version) &&
+        ((q.epoch === undefined && q.revision === undefined) ||
+          (q.epoch === inv.epoch && q.revision === String(inv.revision)))
+      );
+    };
+    if (!matches())
+      return res.status(409).json({ error: "Mesh inventory changed" });
     try {
       const { compressed } = await read_mesh_file(req.params.short_code, {
         ...storage_options,
@@ -26,9 +43,21 @@ export function create_mesh_handler(options = {}) {
       const current = inventory_store?.inventory.get(req.params.short_code);
       if (
         inventory_store &&
-        (current?.status !== "ready" || current.sha256 !== sha)
+        (current?.status !== "ready" ||
+          current.sha256 !== sha ||
+          (inventory_store.v3 &&
+            !inventory_store.is_validated(req.params.short_code, sha)))
       )
         return res.status(409).json({ error: "Mesh requires rebuilding" });
+      if (!matches())
+        return res.status(409).json({ error: "Mesh inventory changed" });
+      if (inventory_store?.inventory.profile) {
+        res.setHeader(
+          "X-Mesh-Profile",
+          String(inventory_store.inventory.profile.version),
+        );
+        res.setHeader("X-Mesh-Namespace", inventory_store.inventory.namespace);
+      }
       res.setHeader("Content-Type", "application/gzip");
       // The gzip file is the binary asset, not HTTP content encoding.
       res.setHeader("Cache-Control", "no-cache");

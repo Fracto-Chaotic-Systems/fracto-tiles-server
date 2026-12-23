@@ -26,12 +26,13 @@ export function flightReplication(store, env) {
     policy.state.group_id !== "flight-" + fresh.release ||
     !Number.isInteger(maxLevel) ||
     maxLevel < 3 ||
-    maxLevel > 34
+    maxLevel > (store.v3 ? fresh.ceiling : 34)
   )
     throw Error("Invalid flight replication configuration");
   const send = policy.id === flight.owner;
   const binding = {
     release: fresh.release,
+    ...(store.v3 && { run: fresh.run, profile: 3, binding: fresh.binding }),
     owner: flight.owner,
     replica: freshMembers.find((id) => id !== flight.owner),
   };

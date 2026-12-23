@@ -1,6 +1,7 @@
 import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
 import {
   WINDOW_SYNC_VERSION,
+  WINDOW_SYNC_VERSION_V3,
   check_mesh_record,
 } from "@fracto/sdk/terrain/SyncProtocol.js";
 import express from "express";
@@ -33,6 +34,7 @@ import {
 import {
   MESH_PEER_VALIDATION,
   WINDOW_PEER_VALIDATION,
+  WINDOW_PEER_VALIDATION_V3,
   mesh_validation_receipt,
   matches_peer_validation,
 } from "@fracto/sdk/terrain/PeerValidation.js";
@@ -79,7 +81,9 @@ export class MeshFileSync {
       publish_file,
     });
     if (inventory_store.inventory?.windowed)
-      this.protocol_version = WINDOW_SYNC_VERSION;
+      this.protocol_version = inventory_store.v3
+        ? WINDOW_SYNC_VERSION_V3
+        : WINDOW_SYNC_VERSION;
     this.sessions = new Map();
     trace_methods(this, {
       validate: "mesh.validate",
@@ -228,15 +232,14 @@ export class MeshFileSync {
           sha256: record.sha256,
           bytes: record.compressed_bytes,
           status: record.status,
-          ...window_fields(record),
+          ...window_fields(record, this.store.inventory.profile),
         };
       })
       .sort((a, b) => a.short_code.localeCompare(b.short_code));
     if (records.length > 500000) throw fail("mesh_catalog_limit", 413);
     const catalog = {
       ...this.identity(),
-      version:
-        this.protocol_version === WINDOW_SYNC_VERSION ? WINDOW_SYNC_VERSION : 2,
+      version: this.store.inventory.windowed ? this.protocol_version : 2,
       validation,
       records,
     };
@@ -257,9 +260,11 @@ export class MeshFileSync {
             catalog_modes: ["metadata-v1"],
             transfer_modes: [
               "batch-v1",
-              this.protocol_version === WINDOW_SYNC_VERSION
-                ? WINDOW_PEER_VALIDATION
-                : MESH_PEER_VALIDATION,
+              this.store.v3
+                ? WINDOW_PEER_VALIDATION_V3
+                : this.protocol_version === WINDOW_SYNC_VERSION
+                  ? WINDOW_PEER_VALIDATION
+                  : MESH_PEER_VALIDATION,
               "group-commit-v1",
             ],
           }
@@ -315,15 +320,28 @@ export class MeshFileSync {
     if (sha(data) !== expected.sha256 || data.length !== expected.bytes)
       throw fail("mesh_checksum_mismatch", 422);
     if (this.store.inventory.windowed) {
-      check_mesh_record(expected, WINDOW_SYNC_VERSION);
+      check_mesh_record(expected, this.protocol_version);
+      if (
+        (this.store.v3 || validation?.profile?.version === 3) &&
+        validation !== undefined &&
+        !matches_peer_validation(validation, code, expected, this.identity())
+      )
+        throw fail("mesh_source_mismatch");
       if (expected.short_code !== code || expected.status !== "ready")
         throw fail("mesh_source_mismatch");
       return validate_window_mesh(data, code, this.store, {
         record: expected,
         read_tile: this.read_tile,
+        reuse_sources: true,
         trusted:
           this.store.is_validated(code, expected.sha256) ||
-          matches_peer_validation(validation, code, expected, this.identity()),
+          (!this.store.v3 &&
+            matches_peer_validation(
+              validation,
+              code,
+              expected,
+              this.identity(),
+            )),
       });
     }
     if (this.store.is_validated(code, expected.sha256)) return;
