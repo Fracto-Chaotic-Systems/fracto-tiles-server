@@ -273,13 +273,14 @@ test("a changed mesh build profile invalidates persisted source-validation recei
   const f = await fixture(t);
   await f.write("00");
   await catalog(f.make());
-  const version = TERRAIN_MESH_PROFILE.version;
+  // Change the build within v1. A v2 store also requires a numerical index.
+  const smoothing = TERRAIN_MESH_PROFILE.smoothing;
   try {
-    TERRAIN_MESH_PROFILE.version = version + 1;
+    TERRAIN_MESH_PROFILE.smoothing = smoothing + "-changed";
     const changed = await new MeshInventoryStore(f.options).initialize();
     assert.equal(changed.is_validated("00"), false);
     assert.equal(changed.inventory.get("00").status, "stale");
   } finally {
-    TERRAIN_MESH_PROFILE.version = version;
+    TERRAIN_MESH_PROFILE.smoothing = smoothing;
   }
 });
