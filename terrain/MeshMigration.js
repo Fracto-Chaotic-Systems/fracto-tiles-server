@@ -52,6 +52,62 @@ export default class MeshMigration {
       this.running = false;
     }
   }
+  // Every publication has already been validated against the numerical
+  // snapshot. Check those receipts here. The paired comparison separately
+  // hashes every served file on both machines before advancing.
+  async flightCheck(level) {
+    const { store, targets, ns } = this.p;
+    if (!store.v3 || !store.flight || level !== store.fresh.last || level < 6)
+      reject("Invalid v3 flight level", 400);
+    const guard = this.reserve(true);
+    try {
+      return await store.enqueue(async () => {
+        const revision = store.inventory.revision;
+        const check = () => {
+          guard(level);
+          if (!targets.config.paused || store.inventory.revision !== revision)
+            reject("Flight changed during verification");
+        };
+        check();
+        store.journal.meta.delete("flight-audit");
+        const expected = store.fresh.counts[level];
+        let indexed = 0;
+        for (const code of store.window_index.codes()) {
+          if (code.length !== level) continue;
+          if (!store.is_validated(code))
+            reject("Invalid flight receipt " + code);
+          store.assert_window(code, store.inventory.get(code));
+          if (++indexed % 256 === 0) {
+            await new Promise((resolve) => setImmediate(resolve));
+            check();
+          }
+        }
+        check();
+        const row = store.inventory
+          .summary()
+          .levels.find((r) => r.level === level);
+        if (
+          indexed !== expected ||
+          row?.ready !== expected ||
+          row.total !== expected
+        )
+          reject("Incomplete v3 flight");
+        store.journal.meta.set("flight-audit", {
+          level,
+          revision,
+          coverage: store.fresh.coverage,
+        });
+        return {
+          namespace: ns,
+          level,
+          passed: true,
+          levels: [{ level, indexed }],
+        };
+      });
+    } finally {
+      this.running = false;
+    }
+  }
   async freshAcceptance(level, on_issue) {
     const { store, targets } = this.p;
     if (!store.fresh || !Number.isInteger(level) || !store.fresh.counts[level])

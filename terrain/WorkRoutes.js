@@ -1,4 +1,6 @@
 import {
+  ownerCoverage,
+  admittedCoverage,
   nextIndex,
   probeLevel,
   admitLevel,
@@ -122,11 +124,24 @@ export function work_routes(production, allowed, env = process.env) {
     next();
   });
   if (production.store?.flight && production.migration) {
+    if (production.store.v3) {
+      router.get(
+        "/next-coverage",
+        safe(() => ownerCoverage(production)),
+      );
+      router.get(
+        "/admitted-coverage",
+        safe((req) => admittedCoverage(production, Number(req.query.level))),
+      );
+    }
     router.get(
       "/next-index",
       safe(() => nextIndex(production)),
     );
     for (const [route, run] of [
+      ...(production.store.v3
+        ? [["flight-check", (p, level) => p.migration.flightCheck(level)]]
+        : []),
       ["probe", probeLevel],
       ["admit", admitLevel],
       ["verify-windows", verifyWindows],

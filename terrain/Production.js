@@ -90,7 +90,7 @@ export class Production {
  CREATE UNIQUE INDEX IF NOT EXISTS production_tokens ON production_tiles(token) WHERE token IS NOT NULL;`);
     if (this.store.inventory.windowed) {
       this.repairs = new MeshRepairs(this);
-      if (!this.store.v3 && !this.store.migration_retired)
+      if ((!this.store.v3 || this.store.flight) && !this.store.migration_retired)
         this.migration = new MeshMigration(this);
     } else this.recovery = new LegacyRecovery(sync);
     this.failures = new MeshFailures(this);

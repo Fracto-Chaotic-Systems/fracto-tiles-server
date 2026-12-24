@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual as same } from "node:util";
 import {
   MESH_LAYOUT,
+  mesh_relative_path,
   assert_mesh_capacity,
 } from "@fracto/sdk/terrain/Paths.js";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
@@ -13,7 +14,7 @@ import { terrain_namespace } from "@fracto/sdk/terrain/Cache.js";
 import { TERRAIN_MESH_PROFILE_V3 as profile } from "@fracto/sdk/terrain/Profile.js";
 import { policy_members } from "@fracto/sdk/terrain/LevelAssignment.js";
 import { create_window_reader_v3 } from "@fracto/sdk/terrain/Window.js";
-import { levelCodes } from "./FreshLevels.js";
+import { levelCodes, replayV3 } from "./FreshLevels.js";
 import { LevelPolicy } from "./LevelPolicy.js";
 
 const hash = (s) => createHash("sha256").update(s).digest("hex");
@@ -133,7 +134,7 @@ export async function probeV3(generation, getLevel, read_tile) {
 }
 // First activation must still see a vacant sibling. On later starts accept
 // only level-3 output paths, including interrupted atomic file writes.
-async function checkFiles(root, seed, ns, active) {
+async function checkFiles(root, seed, ns, active, last) {
   const fixed = new Set([
     ".fracto-mesh-store.json",
     "fresh-v3.json",
@@ -142,38 +143,54 @@ async function checkFiles(root, seed, ns, active) {
     "inventory.sqlite-shm",
   ]);
   const base = (name) => name.replace(/\.[a-f0-9-]{36}\.tmp$/, "");
-  const allowed = new Set([...seed.keys()].map((code) => code + ".gz"));
-  for (const name of await fs.readdir(root)) {
-    const file = path.join(root, name);
-    if (active && name === "manifests") {
-      await safe(file, true);
-      for (const id of await fs.readdir(file)) {
-        requireState(id === ns, "unexpected-v3-content");
-        const dir = path.join(file, id);
-        await safe(dir, true);
-        for (const entry of await fs.readdir(dir)) {
-          requireState(
-            /^region-level-3(?:-[a-f0-9]{16}){1,2}\.json$/.test(base(entry)),
-            "unexpected-v3-content",
-          );
-          await safe(path.join(dir, entry));
+  const directories = new Set();
+  for (const code of seed.keys()) {
+    const parts = mesh_relative_path(code).split("/");
+    for (let i = 1; i < parts.length; i++)
+      directories.add(parts.slice(0, i).join("/"));
+  }
+  async function visit(dir, prefix = "") {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const { name } = entry;
+      const file = path.join(dir, name);
+      const relative = prefix + name;
+      if (!prefix && fixed.has(name)) {
+        await safe(file);
+      } else if (active && relative === "manifests") {
+        await safe(file, true);
+        for (const id of await fs.readdir(file)) {
+          requireState(id === ns, "unexpected-v3-content");
+          const folder = path.join(file, id);
+          await safe(folder, true);
+          for (const item of await fs.readdir(folder)) {
+            const match =
+              /^region-level-([3-9]|10)(?:-[a-f0-9]{16}){1,2}\.json$/.exec(
+                base(item),
+              );
+            requireState(
+              match && Number(match[1]) <= last,
+              "unexpected-v3-content",
+            );
+            await safe(path.join(folder, item));
+          }
         }
+      } else if (active && directories.has(relative)) {
+        await safe(file, true);
+        await visit(file, relative + "/");
+      } else {
+        const code = base(name).slice(0, -3);
+        requireState(
+          active &&
+            entry.isFile() &&
+            seed.has(code) &&
+            mesh_relative_path(code) === prefix + base(name),
+          "unexpected-v3-content",
+        );
+        await safe(file);
       }
-    } else if (active && MESH_LAYOUT === "level" && name === "L03") {
-      await safe(file, true);
-      for (const entry of await fs.readdir(file)) {
-        requireState(allowed.has(base(entry)), "unexpected-v3-content");
-        await safe(path.join(file, entry));
-      }
-    } else {
-      requireState(
-        fixed.has(name) ||
-          (active && MESH_LAYOUT === "shortcode" && allowed.has(base(name))),
-        "unexpected-v3-content",
-      );
-      await safe(file);
     }
   }
+  await visit(root);
 }
 
 export async function freshV3(request, source, getLevel, legacy, read_tile) {
@@ -230,7 +247,10 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
   if (request.existing) requireState(exists, "missing-v3-sibling");
   if (init) await capacityV3(root, inputs.index.size);
   else requireState(exists, "v3-not-initialized");
-  let members, owner, server;
+  let members,
+    owner,
+    server,
+    admitted = stamp;
   if (exists) {
     await safe(root, true);
     requireState((await fs.realpath(root)) === root, "unsafe-v3-parent");
@@ -250,7 +270,16 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
         );
       server = local?.server_id;
       const active = !init && meta.has("fresh-members");
-      await checkFiles(root, seed, ns, active);
+      if (active)
+        admitted = replayV3(
+          stamp,
+          getLevel,
+          db,
+          seed,
+          server !== meta.get("flight-owner"),
+        );
+      const last = admitted.last;
+      await checkFiles(root, seed, ns, active, last);
       const queue = new SqliteCollection(db, "mesh-targets").get(ns);
       requireState(
         meta.get("schema") === 2 &&
@@ -260,25 +289,36 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
           (active
             ? (same(local.levels, []) ||
                 (server === meta.get("flight-owner") &&
-                  same(local.levels, [3]))) &&
+                  [last, last - 1].some(
+                    (n) =>
+                      n >= 3 &&
+                      same(
+                        local.levels,
+                        Array.from({ length: n - 2 }, (_, i) => i + 3),
+                      ),
+                  ))) &&
               Number.isSafeInteger(queue?.revision) &&
               queue.revision >= 0 &&
               typeof queue.paused === "boolean" &&
-              same(queue.targets, targets.targets) &&
+              same(queue.targets, [
+                { id: "flight", first: last, last, region: null },
+              ]) &&
               !db
                 .prepare(
-                  "SELECT 1 FROM meshes WHERE namespace IS NOT ? OR level IS NOT 3 LIMIT 1",
+                  "SELECT 1 FROM meshes WHERE namespace IS NOT ? OR level NOT BETWEEN 3 AND ? LIMIT 1",
                 )
-                .get(ns) &&
+                .get(ns, last) &&
               !db
                 .prepare(
-                  "SELECT 1 FROM mesh_counts WHERE namespace IS NOT ? OR level IS NOT 3 LIMIT 1",
+                  "SELECT 1 FROM mesh_counts WHERE namespace IS NOT ? OR level NOT BETWEEN 3 AND ? LIMIT 1",
                 )
-                .get(ns) &&
+                .get(ns, last) &&
               db
-                .prepare("SELECT code FROM meshes")
+                .prepare("SELECT code,level FROM meshes")
                 .all()
-                .every((row) => seed.has(row.code))
+                .every(
+                  (row) => seed.has(row.code) && row.level === row.code.length,
+                )
             : local.levels.length === 0 &&
               !local.operation_id &&
               same(queue, targets) &&
@@ -326,7 +366,7 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
   const store = new MeshInventoryStore(options);
   try {
     await store.initialize();
-    store.fresh = stamp;
+    store.fresh = admitted;
     store.freshMembers = members;
     store.levelPolicy = new LevelPolicy(store, { group });
     requireState(

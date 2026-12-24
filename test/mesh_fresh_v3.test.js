@@ -13,7 +13,7 @@ async function fixture(t) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), "fracto-g6-"));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
   const source = { source_generation: "test" },
-    get = (n) => ({ columns: [{ tiles: [{ short_code: "0".repeat(n) }] }] });
+    get = (n) => ({ columns: [{ left: -2, tiles: [{ short_code: "0".repeat(n), bottom: 0 }] }] });
   const tile = Array.from({ length: 256 }, () => Array(256).fill([0, 9])),
     read = () => tile;
   const { proof } = await probeV3("test", get, read);
@@ -267,4 +267,218 @@ test("activated v3 reopens validated replica files without granting work", async
     await s.close();
   }
   await assert.rejects(open(active), /invalid-v3-inventory/);
+});
+
+import { flightReplication } from "../terrain/FlightReplication.js";
+import { MeshReplication } from "../terrain/Replication.js";
+import {
+  windowProof,
+  ownerCoverage,
+  probeLevel,
+  admitLevel,
+  verifyWindows,
+  flightBatch,
+  nextIndex,
+} from "../terrain/FreshLevels.js";
+
+test("automatic v3 admission, production, validated replication and reopen through 10", async (t) => {
+  const { open, active, roster, receipt, tile, base } = await fixture(t);
+  const a = await receipt(),
+    b = await receipt("peer");
+  await fs.writeFile(roster, JSON.stringify([a.row, b.row]));
+  const group_id = "flight-" + a.row.release,
+    membership_revision = "r";
+  async function boot(name, peer) {
+    const s = await open(active, name);
+    t.after(async () => {
+      if (s.journal.db.isOpen) await s.close();
+    });
+    const policy = s.levelPolicy;
+    policy.apply({
+      action: "configure",
+      members: s.freshMembers,
+      group_id,
+      membership_revision,
+      peer_revision: "p",
+    });
+    policy.apply({ action: "activate" });
+    const sync = new MeshFileSync({
+      inventory_store: s,
+      read_tile: () => tile,
+    });
+    const p = new Production(sync, {
+      localDelay: 0,
+      getLevel: s.flight.getLevel,
+    });
+    clearInterval(p.repairs.timer);
+    t.after(() => clearInterval(p.timer));
+    const flight = flightReplication(s, {
+      FRACTO_MESH_FLIGHT_MEMBER: policy.id,
+      FRACTO_MESH_REPLICA_MAX_LEVEL: "3",
+      FRACTO_MESH_LEVEL_PEERS: JSON.stringify([peer]),
+      FRACTO_MESH_REPLICATION_PEERS: JSON.stringify([peer]),
+      FRACTO_DATABASE_SYNC_PEERS: JSON.stringify({
+        [peer]: { endpoint: peer, token: "t".repeat(32) },
+      }),
+    });
+    const rep = new MeshReplication(
+      sync,
+      [peer],
+      p,
+      Date.now,
+      flight.peers,
+      flight,
+    );
+    s.flight.replicationStatus = () => rep.queue.settings.status(peer);
+    return { s, p, policy, rep, peer };
+  }
+  const owner = await boot("meshes", "http://replica"),
+    replica = await boot("peer", "http://owner");
+  const { p, policy, peer, rep } = owner;
+  const get = replica.s.flight.getLevel;
+  replica.s.flight.getLevel = (n) => (n < 6 ? get(n) : { columns: [] });
+  const levels = [];
+  for (let n = 3; n <= 10; n++) {
+    if (n > 3) {
+      if (n >= 6) {
+        assert.throws(() => nextIndex(replica.p), /No indexed/);
+        const footprint = ownerCoverage(p);
+        const file = path.join(base, "coverage-" + n + ".json");
+        await fs.writeFile(
+          file,
+          JSON.stringify({ ...footprint, run: randomUUID() }),
+        );
+        assert.throws(() => nextIndex(replica.p), /Changed owner/);
+        await fs.writeFile(file, JSON.stringify(footprint));
+        assert.deepEqual(nextIndex(replica.p), nextIndex(p));
+      }
+      if (n === 6) {
+        // Level 6 is the first lab level spanning more than one probe page.
+        const flight = p.store.flight,
+          original = flight.getLevel;
+        const tiles = Array.from({ length: 513 }, (_, i) => ({
+          short_code: i.toString(4).padStart(n, "0"),
+        }));
+        flight.getLevel = () => ({ columns: [{ tiles }] });
+        const originalRead = p.sync.read_tile;
+        let reads = 0;
+        p.sync.read_tile = () => {
+          reads++;
+          return tile;
+        };
+        assert.deepEqual(await probeLevel(p, n), {
+          level: n,
+          scanned: 512,
+          count: 513,
+        });
+        assert.equal(flight.preview, null);
+        await assert.rejects(admitLevel(p, n), /Probe the next level/);
+        assert.match((await probeLevel(p, n)).windows, /^[a-f0-9]{64}$/);
+        assert.equal(reads, 513);
+        flight.getLevel = original;
+        p.sync.read_tile = originalRead;
+        const read = replica.p.sync.read_tile;
+        replica.p.sync.read_tile = async () => null;
+        await assert.rejects(probeLevel(replica.p, n), /invalid-source-000000/);
+        assert.equal(replica.s.fresh.last, 5);
+        replica.p.sync.read_tile = read;
+      }
+      const preview = await probeLevel(p, n);
+      assert.deepEqual(await probeLevel(replica.p, n), preview);
+      await assert.rejects(admitLevel(p, n));
+      await fs.writeFile(
+        path.join(base, "level-" + n + ".json"),
+        JSON.stringify({ members: p.store.freshMembers, proof: preview }),
+      );
+      await admitLevel(replica.p, n);
+      assert.equal(rep.flight.settings.maxLevel, n - 1);
+      await admitLevel(p, n);
+      await assert.rejects(verifyWindows(p, n), /mesh_level_not_assigned/);
+      assert.equal(policy.permits(n), false);
+    }
+    levels.push(n);
+    const {
+      operation: { operation },
+    } = policy.apply({
+      action: "begin",
+      levels: [...levels],
+      expected_revision: policy.state.revision,
+      request_id: "grant-" + n,
+      membership_revision,
+    });
+    for (const member of [policy, replica.policy]) {
+      member.apply({ action: "reserve", operation });
+      policy.apply({ action: "grant", id: operation.id, member: member.id });
+    }
+    policy.apply({ action: "commit", id: operation.id });
+    for (const member of [policy, replica.policy])
+      member.apply({ action: "decision", operation, phase: "committed" });
+    if (n > 3)
+      assert.equal(
+        (await verifyWindows(p, n)).windows,
+        p.store.fresh.extensions.at(-1).windows,
+      );
+    const change = (action) =>
+      p.targets.change({ revision: p.targets.config.revision, action });
+    change("resume");
+    const { job } = flightBatch(p, n);
+    change("pause");
+    for (let i = 0; i < 200 && p.active; i++)
+      await new Promise((r) => setTimeout(r, 40));
+    assert.equal(p.get(job.id).status, "completed");
+    const batch = { ...rep.claim({ peer }), peer };
+    assert.equal(batch.records.length, 1);
+    assert.equal(batch.records[0].short_code, "0".repeat(n));
+    const { files } = await rep.read(batch);
+    const { results } = await replica.rep.receive(
+      { identity: batch.identity, files },
+      true,
+    );
+    rep.queue.finish({ peer, lease: batch.lease, results });
+    assert.equal(
+      replica.s.is_validated("0".repeat(n), batch.records[0].sha256),
+      true,
+    );
+    assert.deepEqual(replica.policy.levels, []);
+    assert.equal(replica.p.targets.config.paused, true);
+    assert.equal(rep.flight.settings.maxLevel, n);
+    const audit =
+      n >= 6
+        ? await p.migration.flightCheck(n)
+        : await p.migration.freshAcceptance(n);
+    assert.equal(audit.passed, true, JSON.stringify(audit.issues));
+  }
+  assert.throws(() => nextIndex(p));
+  for (const [name, { s }] of [
+    ["meshes", owner],
+    ["peer", replica],
+  ]) {
+    await s.close();
+    const reopened = await open(active, name);
+    try {
+      assert.equal(reopened.fresh.last, 10);
+      assert.equal(reopened.inventory.summary().ready, 8);
+      assert.ok(reopened.window_index.digest("0000000000"));
+      reopened.journal.db.exec(
+        "DELETE FROM inventory_values WHERE collection='flight-v3-sources' AND key='0000000000'",
+      );
+    } finally {
+      await reopened.close();
+    }
+    await assert.rejects(open(active, name), /Missing admitted/);
+  }
+});
+
+test("fast admission proofs reproduce SDK 5x5 windows with holes and distinct neighbours", async () => {
+  const codes = ["000", "001", "002", "010", "011", "021", "031", "100"];
+  const get = (n) => ({
+    columns: [{ tiles: codes.map((c) => ({ short_code: c.padEnd(n, "0") })) }],
+  });
+  const read = (c) =>
+    Array.from({ length: 256 }, () => Array(256).fill([0, parseInt(c, 4) + 1]));
+  const { index, levels } = await probeV3("test", get, read);
+  for (const row of levels) {
+    const list = [...index.keys()].filter((code) => code.length === row.level);
+    assert.equal(windowProof(list, index), row.windows);
+  }
 });

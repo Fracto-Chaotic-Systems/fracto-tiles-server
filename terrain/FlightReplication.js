@@ -36,8 +36,11 @@ export function flightReplication(store, env) {
     owner: flight.owner,
     replica: freshMembers.find((id) => id !== flight.owner),
   };
+  // The v3 receiver admits first. An extension opens replication only for
+  // the admitted codes and only after the owner has the matching grant.
+  const limit = () => (store.v3 ? store.fresh.last : maxLevel);
   const eligible = (code) =>
-    code.length <= maxLevel &&
+    code.length <= limit() &&
     !!store.fresh.counts[code.length] &&
     store.window_index.has(code);
   const check = (identity, records, outgoing) => {
@@ -69,7 +72,9 @@ export function flightReplication(store, env) {
     settings: {
       enabled: true,
       direction: send ? "send" : "receive",
-      maxLevel,
+      get maxLevel() {
+        return limit();
+      },
       batch: MESH_BATCH_FILES,
       parallel: 2,
       retry: 60,

@@ -1,12 +1,18 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
 import fs from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { create_window_reader } from "@fracto/sdk/terrain/Window.js";
 import {
   transform_candidates,
   transform_region,
 } from "@fracto/sdk/terrain/TransformPlan.js";
+import { tone_layout_v3 } from "@fracto/sdk/terrain/Window.js";
+import { stable_json } from "@fracto/sdk/terrain/Identity.js";
+import { terrain_samples } from "@fracto/sdk/terrain/Geometry.js";
+import { source_snapshot } from "@fracto/sdk/terrain/SourceSnapshot.js";
+import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 import { reject } from "./Publication.js";
 
 const hex = (x) => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
@@ -29,14 +35,87 @@ export function levelCodes(getLevel, level, sorted = true) {
   return sorted ? [...codes].sort() : [...codes];
 }
 
-function candidate(store, level) {
+// A bitmap of the northern half needs at most 64 KiB at level 10.
+// Numerical indexes can differ after interrupted sharing. Only the replica
+// uses the owner's mesh footprint. Both still hash their own numerical tiles.
+export function ownerCoverage(p) {
+  const { store } = p;
+  if (!store.v3 || store.levelPolicy.id !== store.flight.owner)
+    reject("Expected v3 flight owner");
+  const { codes, proof } = candidate(store, store.fresh.last + 1);
+  return {
+    proof,
+    run: store.fresh.run,
+    bitmap: encodeCodes(codes, proof.level),
+  };
+}
+
+function encodeCodes(codes, level) {
+  const bits = Buffer.alloc((2 * 4 ** (level - 1)) / 8);
+  for (const code of codes) {
+    const i = parseInt(code, 4);
+    bits[i >> 3] |= 1 << (i & 7);
+  }
+  return bits.toString("base64");
+}
+
+export function admittedCoverage(p, level) {
+  const { store } = p;
+  if (
+    !store.v3 ||
+    !Number.isInteger(level) ||
+    level < 3 ||
+    level > store.fresh.last
+  )
+    reject("Expected an admitted level", 400);
+  const codes = [...store.window_index.codes()].filter(
+    (c) => c.length === level,
+  );
+  return {
+    level,
+    bitmap: encodeCodes(codes, level),
+    namespace: store.fresh.namespace,
+  };
+}
+
+function fromBitmap(level, bitmap) {
+  const bits = Buffer.from(bitmap, "base64");
+  if (
+    bits.length !== (2 * 4 ** (level - 1)) / 8 ||
+    bits.toString("base64") !== bitmap
+  )
+    reject("Invalid v3 flight coverage");
+  const codes = [];
+  for (let i = 0; i < bits.length * 8; i++)
+    if (bits[i >> 3] & (1 << (i & 7)))
+      codes.push(i.toString(4).padStart(level, "0"));
+  if (!codes.length) reject("Empty v3 flight coverage");
+  return codes;
+}
+
+function candidate(store, level, replayCodes) {
   const s = store.fresh;
-  if (!store.flight || level !== s.last + 1 || level > 34)
+  if (!store.flight || level !== s.last + 1 || level > (store.v3 ? 10 : 34))
     reject("Expected the next flight level", 400);
-  const codes = levelCodes(store.flight.getLevel, level);
+  let codes = replayCodes,
+    paired;
+  if (
+    !codes &&
+    store.v3 &&
+    level >= 6 &&
+    store.levelPolicy &&
+    store.levelPolicy.id !== store.flight.owner
+  ) {
+    const file = path.join(store.flight.dir, "coverage-" + level + ".json");
+    if (existsSync(file)) {
+      paired = JSON.parse(readFileSync(file, "utf8"));
+      codes = fromBitmap(level, paired.bitmap);
+    }
+  }
+  codes ??= levelCodes(store.flight.getLevel, level);
   const coverage = createHash("sha256");
   for (const code of codes) coverage.update(code + "\n");
-  return {
+  const result = {
     codes,
     proof: {
       level,
@@ -47,6 +126,105 @@ function candidate(store, level) {
       namespace: s.namespace,
     },
   };
+  if (paired && (paired.run !== s.run || !same(paired.proof, result.proof)))
+    reject("Changed owner coverage");
+  return result;
+}
+
+// A v3 level is immutable. Read each numerical tile once and derive all
+// same-level 5x5 window identities from the resulting digest map.
+export function windowProof(codes, sources) {
+  const windows = createHash("sha256");
+  for (const short_code of codes) {
+    const source_sha256 = sources.get(short_code);
+    if (!hex(source_sha256)) throw Error("Missing admitted v3 source");
+    const slots = tone_layout_v3(short_code).slots.map((slot) =>
+      slot && sources.has(slot.short_code)
+        ? { ...slot, source_sha256: sources.get(slot.short_code) }
+        : null,
+    );
+    const sha = createHash("sha256")
+      .update(stable_json({ short_code, source_sha256, slots }))
+      .digest("hex");
+    windows.update(short_code + " " + sha + "\n");
+  }
+  return windows.digest("hex");
+}
+
+function checkSeed(s, proof) {
+  const seed = s.levels.find((x) => x.level === proof.level);
+  if (
+    seed &&
+    (seed.count !== proof.count ||
+      seed.coverage !== proof.coverage ||
+      seed.windows !== proof.windows)
+  )
+    throw Error("Changed v3 seed windows");
+}
+
+export function replayV3(stamp, getLevel, db, seed, replica) {
+  const store = { fresh: stamp, v3: true, flight: { getLevel } };
+  const extensions =
+    new SqliteCollection(db, "meta").get("flight-levels") ?? [];
+  const sources = new Map(new SqliteCollection(db, "flight-v3-sources"));
+  if (!Array.isArray(extensions)) throw Error("Invalid v3 extensions");
+  for (const entry of extensions) {
+    const pinned =
+      replica && entry.level >= 6
+        ? [...sources.keys()]
+            .filter((code) => code.length === entry.level)
+            .sort()
+        : undefined;
+    const next = candidate(store, entry.level, pinned);
+    if (!next.codes.length) throw Error("Missing admitted v3 source");
+    const proof = { ...next.proof, windows: windowProof(next.codes, sources) };
+    checkSeed(stamp, proof);
+    if (!same(proof, entry)) throw Error("Admitted v3 coverage changed");
+    for (const c of next.codes) seed.set(c, sources.get(c));
+    store.fresh = extend(store.fresh, entry);
+  }
+  if (sources.size !== seed.size - stamp.counts[3])
+    throw Error("Unexpected v3 sources");
+  return store.fresh;
+}
+
+async function probeV3Page(p, codes, proof, guard) {
+  const { flight, fresh } = p.store;
+  // A repeat after a completed but mismatched probe must re-read repaired inputs.
+  if (
+    !same(flight.scan?.proof, proof) ||
+    flight.scan.sources.size === codes.length
+  )
+    flight.scan = { proof, sources: new Map() };
+  const { sources } = flight.scan;
+  const end = Math.min(codes.length, sources.size + 512);
+  for (let i = sources.size; i < end; i += 4) {
+    const page = codes.slice(i, Math.min(end, i + 4));
+    const entries = await Promise.all(
+      page.map(async (code) => {
+        let tile;
+        try {
+          tile = await p.sync.read_tile(code);
+          terrain_samples(tile);
+        } catch {
+          reject("invalid-source-" + code, 422);
+        }
+        return [
+          code,
+          createHash("sha256").update(JSON.stringify(tile)).digest("hex"),
+        ];
+      }),
+    );
+    guard();
+    for (const [code, sha] of entries) sources.set(code, sha);
+  }
+  if (sources.size < codes.length)
+    return { level: proof.level, scanned: sources.size, count: codes.length };
+  const preview = { ...proof, windows: windowProof(codes, sources) };
+  checkSeed(fresh, preview);
+  check(p);
+  flight.preview = preview;
+  return preview;
 }
 
 function extend(s, proof) {
@@ -139,6 +317,7 @@ export async function probeLevel(p, level) {
     guard();
     check(p);
     const { codes, proof } = candidate(store, level);
+    if (store.v3) return await probeV3Page(p, codes, proof, guard);
     const windows = await hashWindows(p, codes);
     guard();
     check(p);
@@ -166,8 +345,23 @@ export async function admitLevel(p, level) {
       guard();
       check(p);
       const next = extend(store.fresh, preview);
-      const index = new Set(store.window_index);
-      for (const code of codes) index.add(code);
+      let index;
+      if (store.v3) {
+        const old = store.window_index;
+        const sources = store.flight.scan?.sources;
+        if (!sources || windowProof(codes, sources) !== preview.windows)
+          reject("Probe the next level first");
+        index = source_snapshot(
+          old.source_generation,
+          (function* () {
+            for (const code of old.codes()) yield [code, old.digest(code)];
+            yield* sources;
+          })(),
+        );
+      } else {
+        index = new Set(store.window_index);
+        for (const code of codes) index.add(code);
+      }
       const q = {
         revision: targets.config.revision + 1,
         paused: true,
@@ -175,6 +369,11 @@ export async function admitLevel(p, level) {
       };
       db.exec("BEGIN IMMEDIATE");
       try {
+        if (store.v3) {
+          const pinned = new SqliteCollection(db, "flight-v3-sources");
+          for (const [code, sha] of store.flight.scan.sources)
+            pinned.set(code, sha);
+        }
         store.journal.meta.set("flight-levels", next.extensions);
         targets.state.set(p.ns, q);
         db.exec("COMMIT");
@@ -186,6 +385,7 @@ export async function admitLevel(p, level) {
       targets.config = q;
       store.fresh = next;
       store.window_index = index;
+      store.flight.scan = null;
       store.flight.preview = null;
       store.emit("coverage");
       return next;
@@ -216,10 +416,14 @@ export async function verifyWindows(p, level) {
     guard(level);
     if (!p.targets.config.paused || level !== store.fresh.last || level <= 3)
       reject("Expected paused admitted level");
-    const windows = await hashWindows(
-      p,
-      levelCodes(store.flight.getLevel, level),
-    );
+    const codes = levelCodes(store.flight.getLevel, level);
+    // The producer checks every numerical read against this pinned snapshot.
+    const windows = store.v3
+      ? windowProof(
+          codes,
+          new Map(codes.map((c) => [c, store.window_index.digest(c)])),
+        )
+      : await hashWindows(p, codes);
     guard(level);
     if (windows !== store.fresh.extensions.at(-1).windows)
       reject("Numerical windows changed");
