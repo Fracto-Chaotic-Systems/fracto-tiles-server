@@ -514,7 +514,6 @@ test("operator assigns sparse levels to either host, builds in browser, replicat
   const run = owner.s.fresh.run;
   await assert.rejects(operatorPage(owner.p, { run: "wrong", level: 0 }));
   for (const { p } of [owner, replica]) {
-    clearInterval(p.timer);
     await operatorPage(p, { run, level: 0 });
     assert.ok(p.browserLimit);
   }
@@ -551,6 +550,8 @@ test("operator assigns sparse levels to either host, builds in browser, replicat
     for (const member of [policy, to.policy])
       member.apply({ action: "decision", operation, phase: "committed" });
     const task = await p.claim("browser", true);
+    // Drive the completion tick explicitly before closing the inventory.
+    clearInterval(p.timer);
     assert.equal(task.work_version, 3);
     const source = JSON.parse(p.check(task.token, "browser").json);
     const built = await build_browser_mesh(source, task.metadata, {
@@ -563,6 +564,9 @@ test("operator assigns sparse levels to either host, builds in browser, replicat
       Buffer.from(built.compressed),
     );
     assert.equal(receipt.window_sha256, task.window_sha256);
+    await p.tick();
+    while(p.ticking) await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(p.get(task.job_id).status, "completed");
     const batch = { ...rep.claim({ peer }), peer };
     assert.equal(batch.records.length, 1);
     const { files } = await rep.read(batch);
