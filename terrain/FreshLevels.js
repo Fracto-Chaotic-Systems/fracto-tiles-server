@@ -46,17 +46,20 @@ export function ownerCoverage(p) {
   return {
     proof,
     run: store.fresh.run,
-    bitmap: encodeCodes(codes, proof.level),
+    ...encodeCodes(codes, proof.level),
   };
 }
 
 function encodeCodes(codes, level) {
+  // A dense level-34 bitmap would take 16 EiB. Keep deeper codes as
+  // fixed-width strings so cost follows actual coverage and no digits round.
+  if (level > 10) return { shortcodes: codes.sort().join("") };
   const bits = Buffer.alloc((2 * 4 ** (level - 1)) / 8);
   for (const code of codes) {
     const i = parseInt(code, 4);
     bits[i >> 3] |= 1 << (i & 7);
   }
-  return bits.toString("base64");
+  return { bitmap: bits.toString("base64") };
 }
 
 export function admittedCoverage(p, level) {
@@ -73,12 +76,28 @@ export function admittedCoverage(p, level) {
   );
   return {
     level,
-    bitmap: encodeCodes(codes, level),
+    ...encodeCodes(codes, level),
     namespace: store.fresh.namespace,
   };
 }
 
-function fromBitmap(level, bitmap) {
+function fromCoverage(level, { bitmap, shortcodes, proof }) {
+  if (level > 10) {
+    if (
+      typeof shortcodes !== "string" ||
+      !shortcodes.length ||
+      shortcodes.length !== level * proof?.count
+    )
+      reject("Invalid v3 flight coverage");
+    const codes = [];
+    for (let i = 0; i < shortcodes.length; i += level) {
+      const code = shortcodes.slice(i, i + level);
+      if (!/^[01][0-3]+$/.test(code) || (i && code <= codes.at(-1)))
+        reject("Invalid v3 flight coverage");
+      codes.push(code);
+    }
+    return codes;
+  }
   const bits = Buffer.from(bitmap, "base64");
   if (
     bits.length !== (2 * 4 ** (level - 1)) / 8 ||
@@ -95,7 +114,7 @@ function fromBitmap(level, bitmap) {
 
 function candidate(store, level, replayCodes) {
   const s = store.fresh;
-  if (!store.flight || level !== s.last + 1 || level > (store.v3 ? 10 : 34))
+  if (!store.flight || level !== s.last + 1 || level > 34)
     reject("Expected the next flight level", 400);
   let codes = replayCodes,
     paired;
@@ -109,7 +128,7 @@ function candidate(store, level, replayCodes) {
     const file = path.join(store.flight.dir, "coverage-" + level + ".json");
     if (existsSync(file)) {
       paired = JSON.parse(readFileSync(file, "utf8"));
-      codes = fromBitmap(level, paired.bitmap);
+      codes = fromCoverage(level, paired);
     }
   }
   codes ??= levelCodes(store.flight.getLevel, level);
@@ -195,7 +214,7 @@ async function probeV3Page(p, codes, proof, guard) {
     !same(flight.scan?.proof, proof) ||
     flight.scan.sources.size === codes.length
   )
-    flight.scan = { proof, sources: new Map() };
+    flight.scan = { codes, proof, sources: new Map() };
   const { sources } = flight.scan;
   const end = Math.min(codes.length, sources.size + 512);
   for (let i = sources.size; i < end; i += 4) {
@@ -316,7 +335,14 @@ export async function probeLevel(p, level) {
     store.flight.preview = null;
     guard();
     check(p);
-    const { codes, proof } = candidate(store, level);
+    // Keep the same footprint across pages. Admission rechecks the
+    // current index before committing the completed proof.
+    const scan = store.v3 && store.flight.scan;
+    const pending =
+      scan &&
+      scan.proof.level === level &&
+      scan.sources.size < scan.codes.length;
+    const { codes, proof } = pending ? scan : candidate(store, level);
     if (store.v3) return await probeV3Page(p, codes, proof, guard);
     const windows = await hashWindows(p, codes);
     guard();

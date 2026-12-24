@@ -164,7 +164,7 @@ async function checkFiles(root, seed, ns, active, last) {
           await safe(folder, true);
           for (const item of await fs.readdir(folder)) {
             const match =
-              /^region-level-([3-9]|10)(?:-[a-f0-9]{16}){1,2}\.json$/.exec(
+              /^region-level-([3-9]|[12][0-9]|3[0-4])(?:-[a-f0-9]{16}){1,2}\.json$/.exec(
                 base(item),
               );
             requireState(

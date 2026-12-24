@@ -13,7 +13,11 @@ async function fixture(t) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), "fracto-g6-"));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
   const source = { source_generation: "test" },
-    get = (n) => ({ columns: [{ left: -2, tiles: [{ short_code: "0".repeat(n), bottom: 0 }] }] });
+    get = (n) => ({
+      columns: [
+        { left: -2, tiles: [{ short_code: "0".repeat(n), bottom: 0 }] },
+      ],
+    });
   const tile = Array.from({ length: 256 }, () => Array(256).fill([0, 9])),
     read = () => tile;
   const { proof } = await probeV3("test", get, read);
@@ -281,7 +285,7 @@ import {
   nextIndex,
 } from "../terrain/FreshLevels.js";
 
-test("automatic v3 admission, production, validated replication and reopen through 10", async (t) => {
+test("automatic v3 admission, production, validated replication and reopen through the SDK limit", async (t) => {
   const { open, active, roster, receipt, tile, base } = await fixture(t);
   const a = await receipt(),
     b = await receipt("peer");
@@ -338,11 +342,24 @@ test("automatic v3 admission, production, validated replication and reopen throu
   const get = replica.s.flight.getLevel;
   replica.s.flight.getLevel = (n) => (n < 6 ? get(n) : { columns: [] });
   const levels = [];
-  for (let n = 3; n <= 10; n++) {
+  for (let n = 3; n <= 34; n++) {
     if (n > 3) {
       if (n >= 6) {
         assert.throws(() => nextIndex(replica.p), /No indexed/);
         const footprint = ownerCoverage(p);
+        if (n > 10) {
+          assert.equal(footprint.shortcodes, "0".repeat(n));
+          assert.equal(footprint.bitmap, undefined);
+          const file = path.join(base, "coverage-" + n + ".json");
+          await fs.writeFile(
+            file,
+            JSON.stringify({ ...footprint, shortcodes: "2".repeat(n) }),
+          );
+          assert.throws(
+            () => nextIndex(replica.p),
+            /Invalid v3 flight coverage/,
+          );
+        }
         const file = path.join(base, "coverage-" + n + ".json");
         await fs.writeFile(
           file,
@@ -359,7 +376,11 @@ test("automatic v3 admission, production, validated replication and reopen throu
         const tiles = Array.from({ length: 513 }, (_, i) => ({
           short_code: i.toString(4).padStart(n, "0"),
         }));
-        flight.getLevel = () => ({ columns: [{ tiles }] });
+        let scans = 0;
+        flight.getLevel = () => {
+          scans++;
+          return { columns: [{ tiles }] };
+        };
         const originalRead = p.sync.read_tile;
         let reads = 0;
         p.sync.read_tile = () => {
@@ -375,6 +396,7 @@ test("automatic v3 admission, production, validated replication and reopen throu
         await assert.rejects(admitLevel(p, n), /Probe the next level/);
         assert.match((await probeLevel(p, n)).windows, /^[a-f0-9]{64}$/);
         assert.equal(reads, 513);
+        assert.equal(scans, 2); // First page and failed admission, never the second page.
         flight.getLevel = original;
         p.sync.read_tile = originalRead;
         const read = replica.p.sync.read_tile;
@@ -456,8 +478,8 @@ test("automatic v3 admission, production, validated replication and reopen throu
     await s.close();
     const reopened = await open(active, name);
     try {
-      assert.equal(reopened.fresh.last, 10);
-      assert.equal(reopened.inventory.summary().ready, 8);
+      assert.equal(reopened.fresh.last, 34);
+      assert.equal(reopened.inventory.summary().ready, 32);
       assert.ok(reopened.window_index.digest("0000000000"));
       reopened.journal.db.exec(
         "DELETE FROM inventory_values WHERE collection='flight-v3-sources' AND key='0000000000'",
