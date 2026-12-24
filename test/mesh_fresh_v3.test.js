@@ -163,3 +163,108 @@ test("G6 confirmation cannot recreate a missing sibling or adopt old validation 
   }
   await assert.rejects(open(), /invalid-v3-inventory/);
 });
+
+test("activated v3 reopens the owner grant, revised paused queue and completed level-3 output", async (t) => {
+  const { open, active, roster, receipt, tile, base } = await fixture(t);
+  const a = await receipt(),
+    b = await receipt("peer");
+  await fs.writeFile(roster, JSON.stringify([a.row, b.row]));
+  let s = await open(active);
+  try {
+    const policy = s.levelPolicy;
+    policy.transaction(() => {
+      policy.state.members = s.freshMembers;
+      policy.state.levels = [3];
+      policy.hold = null;
+      policy.ready = true;
+    });
+    const p = new Production(
+      new MeshFileSync({ inventory_store: s, read_tile: () => tile }),
+      { localDelay: 0 },
+    );
+    p.targets.change({ action: "resume", revision: 0 });
+    const { tone_layout_v3 } = await import("@fracto/sdk/terrain/Window.js");
+    const job = p.enqueue({
+      kind: "region",
+      level: 3,
+      region: { scope: 4 },
+      missing_tiles: [],
+      tiles: [{ short_code: "000", bounds: tone_layout_v3("000").bounds }],
+    });
+    p.targets.change({ action: "pause", revision: 1 });
+    for (let n = 0; n < 200 && p.active; n++)
+      await new Promise((r) => setTimeout(r, 50));
+    assert.equal(p.get(job.id).status, "completed");
+    assert.equal(s.inventory.summary().ready, 1);
+  } finally {
+    await s.close();
+  }
+  s = await open(active);
+  try {
+    assert.equal(s.inventory.summary().ready, 1);
+    assert.deepEqual(s.levelPolicy.state.levels, [3]);
+    const p = new Production(
+      new MeshFileSync({ inventory_store: s, read_tile: () => tile }),
+    );
+    assert.equal(p.targets.config.revision, 2);
+    assert.equal(p.targets.config.paused, true);
+    assert.equal(p.busy(), false);
+  } finally {
+    await s.close();
+  }
+  await fs.writeFile(path.join(base, "meshes-v3", "001.gz"), "foreign");
+  await assert.rejects(open(active), /unexpected-v3-content/);
+});
+
+test("activated v3 reopens validated replica files without granting work", async (t) => {
+  const { open, active, roster, receipt, tile } = await fixture(t);
+  const a = await receipt(),
+    b = await receipt("peer");
+  await fs.writeFile(roster, JSON.stringify([b.row, a.row]));
+  const { create_window_reader_v3 } =
+    await import("@fracto/sdk/terrain/Window.js");
+  const { encode_window_mesh } = await import("@fracto/sdk/terrain/Cache.js");
+  const { createHash } = await import("node:crypto");
+  const read = create_window_reader_v3({
+    source_generation: "test",
+    has: (c) => c === "000",
+    read_tile: () => tile,
+  });
+  const window = await read("000");
+  const { compressed } = encode_window_mesh(window);
+  const { window_sha256, neighbor_mask } = window.metadata;
+  const sha256 = createHash("sha256").update(compressed).digest("hex");
+  let s = await open(active);
+  try {
+    const sync = new MeshFileSync({
+      inventory_store: s,
+      read_tile: () => tile,
+    });
+    await sync.write("000", {
+      expected: null,
+      data: compressed.toString("base64"),
+      record: {
+        short_code: "000",
+        bytes: compressed.length,
+        status: "ready",
+        sha256,
+        window_sha256,
+        neighbor_mask,
+      },
+    });
+  } finally {
+    await s.close();
+  }
+  s = await open(active);
+  try {
+    assert.equal(s.inventory.summary().ready, 1);
+    assert.ok(s.is_validated("000", sha256));
+    assert.deepEqual(s.levelPolicy.state.levels, []);
+    s.levelPolicy.transaction(() => {
+      s.levelPolicy.state.levels = [3];
+    });
+  } finally {
+    await s.close();
+  }
+  await assert.rejects(open(active), /invalid-v3-inventory/);
+});

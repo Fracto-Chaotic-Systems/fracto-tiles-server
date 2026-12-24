@@ -131,6 +131,51 @@ export async function probeV3(generation, getLevel, read_tile) {
   const proof = digest({ profile, generation, levels });
   return { index, levels, proof };
 }
+// First activation must still see a vacant sibling. On later starts accept
+// only level-3 output paths, including interrupted atomic file writes.
+async function checkFiles(root, seed, ns, active) {
+  const fixed = new Set([
+    ".fracto-mesh-store.json",
+    "fresh-v3.json",
+    "inventory.sqlite",
+    "inventory.sqlite-wal",
+    "inventory.sqlite-shm",
+  ]);
+  const base = (name) => name.replace(/\.[a-f0-9-]{36}\.tmp$/, "");
+  const allowed = new Set([...seed.keys()].map((code) => code + ".gz"));
+  for (const name of await fs.readdir(root)) {
+    const file = path.join(root, name);
+    if (active && name === "manifests") {
+      await safe(file, true);
+      for (const id of await fs.readdir(file)) {
+        requireState(id === ns, "unexpected-v3-content");
+        const dir = path.join(file, id);
+        await safe(dir, true);
+        for (const entry of await fs.readdir(dir)) {
+          requireState(
+            /^region-level-3(?:-[a-f0-9]{16}){1,2}\.json$/.test(base(entry)),
+            "unexpected-v3-content",
+          );
+          await safe(path.join(dir, entry));
+        }
+      }
+    } else if (active && MESH_LAYOUT === "level" && name === "L03") {
+      await safe(file, true);
+      for (const entry of await fs.readdir(file)) {
+        requireState(allowed.has(base(entry)), "unexpected-v3-content");
+        await safe(path.join(file, entry));
+      }
+    } else {
+      requireState(
+        fixed.has(name) ||
+          (active && MESH_LAYOUT === "shortcode" && allowed.has(base(name))),
+        "unexpected-v3-content",
+      );
+      await safe(file);
+    }
+  }
+}
+
 export async function freshV3(request, source, getLevel, legacy, read_tile) {
   validate(request);
   const root = path.resolve(legacy) + "-v3",
@@ -195,19 +240,6 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
       marker.namespace_v3 === ns && marker.layout === MESH_LAYOUT,
       "wrong-v3-marker",
     );
-    for (const name of await fs.readdir(root)) {
-      requireState(
-        [
-          ".fracto-mesh-store.json",
-          "fresh-v3.json",
-          "inventory.sqlite",
-          "inventory.sqlite-wal",
-          "inventory.sqlite-shm",
-        ].includes(name),
-        "unexpected-v3-content",
-      );
-      await safe(path.join(root, name));
-    }
     const dbFile = path.join(root, "inventory.sqlite");
     await safe(dbFile);
     const db = new DatabaseSync(dbFile, { readOnly: true });
@@ -217,21 +249,46 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
           "policy-v1",
         );
       server = local?.server_id;
+      const active = !init && meta.has("fresh-members");
+      await checkFiles(root, seed, ns, active);
+      const queue = new SqliteCollection(db, "mesh-targets").get(ns);
       requireState(
         meta.get("schema") === 2 &&
           same(meta.get("fresh-v3"), stamp) &&
           server &&
           local.group_id === group &&
-          local.levels.length === 0 &&
-          !local.operation_id &&
-          same(new SqliteCollection(db, "mesh-targets").get(ns), targets) &&
-          !db.prepare("SELECT 1 FROM meshes LIMIT 1").get() &&
-          !db.prepare("SELECT 1 FROM mesh_counts LIMIT 1").get() &&
-          !db
-            .prepare(
-              "SELECT 1 FROM inventory_values WHERE collection NOT IN ('meta','mesh-production-settings','mesh-targets') LIMIT 1",
-            )
-            .get(),
+          (active
+            ? (same(local.levels, []) ||
+                (server === meta.get("flight-owner") &&
+                  same(local.levels, [3]))) &&
+              Number.isSafeInteger(queue?.revision) &&
+              queue.revision >= 0 &&
+              typeof queue.paused === "boolean" &&
+              same(queue.targets, targets.targets) &&
+              !db
+                .prepare(
+                  "SELECT 1 FROM meshes WHERE namespace IS NOT ? OR level IS NOT 3 LIMIT 1",
+                )
+                .get(ns) &&
+              !db
+                .prepare(
+                  "SELECT 1 FROM mesh_counts WHERE namespace IS NOT ? OR level IS NOT 3 LIMIT 1",
+                )
+                .get(ns) &&
+              db
+                .prepare("SELECT code FROM meshes")
+                .all()
+                .every((row) => seed.has(row.code))
+            : local.levels.length === 0 &&
+              !local.operation_id &&
+              same(queue, targets) &&
+              !db.prepare("SELECT 1 FROM meshes LIMIT 1").get() &&
+              !db.prepare("SELECT 1 FROM mesh_counts LIMIT 1").get() &&
+              !db
+                .prepare(
+                  "SELECT 1 FROM inventory_values WHERE collection NOT IN ('meta','mesh-production-settings','mesh-targets') LIMIT 1",
+                )
+                .get()),
         "invalid-v3-inventory",
       );
       if (init) requireState(!meta.has("fresh-members"), "already-activated");
