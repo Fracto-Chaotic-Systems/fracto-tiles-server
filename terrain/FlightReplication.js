@@ -45,20 +45,23 @@ export function flightReplication(store, env) {
     store.window_index.has(code);
   const check = (identity, records, outgoing) => {
     if (
-      send !== outgoing ||
+      (!store.operator && send !== outgoing) ||
       !same(identity?.flight, binding) ||
       !policy.ready ||
       policy.hold ||
       policy.state.operation_id ||
       policy.membership.blocked ||
       !same(policy.state.members, freshMembers) ||
-      (!send && policy.state.levels.length) ||
+      (!store.operator && !send && policy.state.levels.length) ||
       !records.every(
         ({ short_code: code }) =>
           eligible(code) &&
-          (send
+          (outgoing
             ? policy.permits(code.length)
-            : policy.hasClaim(code.length, flight.owner)),
+            : policy.hasClaim(
+                code.length,
+                freshMembers.find((id) => id !== policy.id),
+              )),
       )
     )
       throw fail("mesh_flight_mismatch", 409);
@@ -67,11 +70,15 @@ export function flightReplication(store, env) {
     peers,
     peer,
     binding,
-    eligible,
+    eligible: (code) =>
+      eligible(code) &&
+      (!store.operator || policy.state.levels.includes(code.length)),
     check,
     settings: {
       enabled: true,
-      direction: send ? "send" : "receive",
+      get direction() {
+        return store.operator ? "both" : send ? "send" : "receive";
+      },
       get maxLevel() {
         return limit();
       },

@@ -64,7 +64,9 @@ export class Production {
       !/^(?:[0-3]{2,34})?$/.test(browserPrefix)
     )
       throw Error("Invalid mesh rollout limits");
-    this.browserLimit = this.store.v3 ? 0 : browserLimit;
+    this.configuredBrowserLimit = browserLimit;
+    this.browserLimit =
+      this.store.v3 && !this.store.operator ? 0 : browserLimit;
     if (this.store.v3) {
       const invalidate = () => {
         this.readerIndex = null;
@@ -90,7 +92,10 @@ export class Production {
  CREATE UNIQUE INDEX IF NOT EXISTS production_tokens ON production_tiles(token) WHERE token IS NOT NULL;`);
     if (this.store.inventory.windowed) {
       this.repairs = new MeshRepairs(this);
-      if ((!this.store.v3 || this.store.flight) && !this.store.migration_retired)
+      if (
+        (!this.store.v3 || this.store.flight) &&
+        !this.store.migration_retired
+      )
         this.migration = new MeshMigration(this);
     } else this.recovery = new LegacyRecovery(sync);
     this.failures = new MeshFailures(this);
@@ -530,7 +535,7 @@ export class Production {
             .stream(code.length, "source")
             .time("source_ms", () => this.sync.read_tile(code)),
         shared: this.store.v3,
-        retain_json: !this.store.v3,
+        retain_json: !this.store.v3 || this.store.operator,
         expected_digest: this.store.v3
           ? (code) => index.digest(code)
           : undefined,
@@ -566,7 +571,7 @@ export class Production {
     };
   }
   async claim(user, automate = false, scheduled = false) {
-    if (this.store.v3 && user !== "local") return null;
+    if (this.store.v3 && !this.store.operator && user !== "local") return null;
     // Immediate legacy requests cannot jump ahead of waiting browsers.
     if (user !== "local" && !scheduled && this.browserClaims.activeRequests) {
       // Legacy controllers may discover a batch for waiting operators, but the

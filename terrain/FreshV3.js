@@ -1,3 +1,4 @@
+import { replayOperator } from "./OperatorLevels.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -278,6 +279,8 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
           seed,
           server !== meta.get("flight-owner"),
         );
+      const operator = active && meta.get("operator-v3") === true;
+      if (operator) admitted = replayOperator(admitted, db, seed);
       const last = admitted.last;
       await checkFiles(root, seed, ns, active, last);
       const queue = new SqliteCollection(db, "mesh-targets").get(ns);
@@ -287,22 +290,27 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
           server &&
           local.group_id === group &&
           (active
-            ? (same(local.levels, []) ||
-                (server === meta.get("flight-owner") &&
-                  [last, last - 1].some(
-                    (n) =>
-                      n >= 3 &&
-                      same(
-                        local.levels,
-                        Array.from({ length: n - 2 }, (_, i) => i + 3),
-                      ),
-                  ))) &&
+            ? (operator
+                ? Array.isArray(local.levels) &&
+                  local.levels.every((n) => admitted.counts[n])
+                : same(local.levels, []) ||
+                  (server === meta.get("flight-owner") &&
+                    [last, last - 1].some(
+                      (n) =>
+                        n >= 3 &&
+                        same(
+                          local.levels,
+                          Array.from({ length: n - 2 }, (_, i) => i + 3),
+                        ),
+                    ))) &&
               Number.isSafeInteger(queue?.revision) &&
               queue.revision >= 0 &&
               typeof queue.paused === "boolean" &&
-              same(queue.targets, [
-                { id: "flight", first: last, last, region: null },
-              ]) &&
+              (operator
+                ? Array.isArray(queue.targets)
+                : same(queue.targets, [
+                    { id: "flight", first: last, last, region: null },
+                  ])) &&
               !db
                 .prepare(
                   "SELECT 1 FROM meshes WHERE namespace IS NOT ? OR level NOT BETWEEN 3 AND ? LIMIT 1",
@@ -380,6 +388,7 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
       await fs.writeFile(file, JSON.stringify(stamp), { flag: "wx" });
     }
     if (!init) {
+      store.operator = store.journal.meta.get("operator-v3") === true;
       store.flight = { owner, dir: path.dirname(request.roster), getLevel };
       store.journal.meta.set("flight-owner", owner);
       store.journal.meta.set("fresh-members", members);

@@ -1,3 +1,4 @@
+import { operatorPage } from "./OperatorLevels.js";
 import { MeshMembership } from "./Membership.js";
 import { randomUUID } from "node:crypto";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
@@ -125,6 +126,24 @@ export class LevelPolicy {
   status(busy) {
     return {
       ...this.state,
+      ...(this.store.v3 &&
+        this.store.flight && {
+          operator_v3: {
+            enabled: !!this.store.operator,
+            run: this.store.fresh.run,
+            counts: this.store.fresh.counts,
+            digests: Object.fromEntries(
+              Object.keys(this.store.fresh.counts).map((level) => [
+                level,
+                this.store.journal.meta.get("operator-level-" + level) ??
+                  this.store.fresh.extensions?.find(
+                    (x) => x.level === Number(level),
+                  )?.windows ??
+                  this.store.fresh.proof,
+              ]),
+            ),
+          },
+        }),
       membership_protocol: 1,
       membership_pending: this.membership.blocked,
       membership: this.membership.summary(),
@@ -329,6 +348,23 @@ export class LevelPolicy {
           )
             throw fail("mesh_assignment_changed");
           if (this.busy(busy)) throw fail("mesh_jobs_active");
+          if (
+            this.store.operator &&
+            this.sql
+              .prepare("SELECT 1 FROM sqlite_master WHERE name='mesh_outbox'")
+              .get()
+          ) {
+            for (const n of state.levels)
+              if (
+                !record.operation.levels.includes(n) &&
+                this.sql
+                  .prepare(
+                    "SELECT 1 FROM mesh_outbox WHERE state='pending' AND length(code)=? LIMIT 1",
+                  )
+                  .get(n)
+              )
+                throw fail("mesh_jobs_active");
+          }
           state.levels = record.operation.levels;
           state.revision = randomUUID();
           state.migration = "complete";
@@ -432,6 +468,10 @@ export class LevelPolicy {
 export function level_handler(policy, busy, production) {
   return async (req, res) => {
     try {
+      if (req.body?.action === "operator-page")
+        return res
+          .set("Cache-Control", "no-store")
+          .json(await operatorPage(production, req.body));
       const run = () => policy.apply(req.body, busy);
       const result = policy.store.enqueue
         ? await policy.store.enqueue(run)

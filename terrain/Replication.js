@@ -49,6 +49,10 @@ export class MeshReplication {
     this.production = production;
     this.yieldToDelivery = new Set();
     this.queue = new ReplicationQueue(sync.store, peers, now, defaults, flight);
+    if (flight && !sync.store.operator)
+      sync.store.once("operator", () =>
+        this.queue.settings.apply(flight.peer, flight.settings),
+      );
   }
   claim({ peer, reconcile }) {
     this.queue.check(peer);
@@ -56,8 +60,10 @@ export class MeshReplication {
     const identity = this.sync.identity();
     if (this.flight) {
       if (
-        this.flight.settings.direction !== "send" ||
-        !this.store.levelPolicy.permits(3)
+        this.store.operator
+          ? !this.store.levelPolicy.levels.length
+          : this.flight.settings.direction !== "send" ||
+            !this.store.levelPolicy.permits(3)
       )
         return { records: [] };
       identity.flight = this.flight.binding;

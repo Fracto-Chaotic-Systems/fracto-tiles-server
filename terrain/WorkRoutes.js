@@ -7,7 +7,10 @@ import {
   verifyWindows,
   flightBatch,
 } from "./FreshLevels.js";
-import { WINDOW_WORK_VERSION } from "@fracto/sdk/terrain/WindowWork.js";
+import {
+  WINDOW_WORK_VERSION,
+  WINDOW_WORK_VERSION_V3,
+} from "@fracto/sdk/terrain/WindowWork.js";
 import express from "express";
 import { MAX_MESH_BYTES } from "./Sync.js";
 import { cors_origin } from "@fracto/sdk/utils/Cors.js";
@@ -83,9 +86,12 @@ export function recovery_routes(production) {
 function claim_route(production, automate, allowed, env) {
   return safe(async (req, user, res) => {
     if (
-      production.store?.v3 ||
+      (production.store?.v3 && !production.store.operator) ||
       (production.store?.inventory?.windowed &&
-        req.query.work_version !== String(WINDOW_WORK_VERSION))
+        req.query.work_version !==
+          String(
+            production.store.v3 ? WINDOW_WORK_VERSION_V3 : WINDOW_WORK_VERSION,
+          ))
     )
       throw Object.assign(Error("incompatible_mesh_worker"), { status: 409 });
     if (req.query.wait_ms === undefined)
@@ -124,6 +130,12 @@ export function work_routes(production, allowed, env = process.env) {
     next();
   });
   if (production.store?.flight && production.migration) {
+    router.use((req, res, next) =>
+      production.store.operator &&
+      ["/probe", "/admit", "/flight-batch"].includes(req.path)
+        ? res.status(409).json({ error: "operator_controlled" })
+        : next(),
+    );
     if (production.store.v3) {
       router.get(
         "/next-coverage",

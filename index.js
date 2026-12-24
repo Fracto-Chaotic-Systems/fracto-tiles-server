@@ -200,7 +200,7 @@ app.get('/mesh-production', (req,res) => {
       enabled: Boolean(production),
       fresh: mesh_inventory.fresh,
       ...(fresh && {v3_preparation: 1}),
-      ...(mesh_inventory.v3 && mesh_inventory.flight && {v3_automatic: 34}),
+      ...(mesh_inventory.v3 && mesh_inventory.flight && (mesh_inventory.operator ? {v3_operator: true} : {v3_automatic: 34})),
       flight_preview: mesh_inventory.flight?.preview,
       replication: mesh_inventory.flight?.replicationStatus?.(),
       allowed: Boolean(production?.browserLimit && principal),

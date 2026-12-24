@@ -1,3 +1,4 @@
+import { operatorColumns } from "./OperatorLevels.js";
 import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Profile.js";
 import { randomUUID } from "node:crypto";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
@@ -137,7 +138,9 @@ export default class MeshTargets {
       );
       const policy = this.p.store.levelPolicy;
       if (!targets.length || (policy && !policy.permits(level))) continue;
-      const data = this.getLevel(level);
+      const data = this.p.store.operator
+        ? operatorColumns(this.p.store, level)
+        : this.getLevel(level);
       if (!data?.columns?.length) continue;
       const regions = targets.some((t) => !t.region)
         ? [transform_region(level, whole)]

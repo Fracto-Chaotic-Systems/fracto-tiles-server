@@ -53,11 +53,10 @@ export default class MeshMigration {
     }
   }
   // Every publication has already been validated against the numerical
-  // snapshot. Check those receipts here. The paired comparison separately
-  // hashes every served file on both machines before advancing.
+  // snapshot. Check recorded validations without reconstructing meshes.
   async flightCheck(level) {
     const { store, targets, ns } = this.p;
-    if (!store.v3 || !store.flight || level !== store.fresh.last || level < 6)
+    if (!store.v3 || !store.flight || level !== store.fresh.last || level < 3)
       reject("Invalid v3 flight level", 400);
     const guard = this.reserve(true);
     try {

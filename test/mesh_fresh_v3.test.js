@@ -285,7 +285,7 @@ import {
   nextIndex,
 } from "../terrain/FreshLevels.js";
 
-test("automatic v3 admission, production, validated replication and reopen through the SDK limit", async (t) => {
+async function paired(t) {
   const { open, active, roster, receipt, tile, base } = await fixture(t);
   const a = await receipt(),
     b = await receipt("peer");
@@ -338,6 +338,11 @@ test("automatic v3 admission, production, validated replication and reopen throu
   }
   const owner = await boot("meshes", "http://replica"),
     replica = await boot("peer", "http://owner");
+  return { owner, replica, open, active, base, tile, membership_revision };
+}
+test("automatic v3 admission, production, validated replication and reopen through the SDK limit", async (t) => {
+  const { owner, replica, open, active, base, tile, membership_revision } =
+    await paired(t);
   const { p, policy, peer, rep } = owner;
   const get = replica.s.flight.getLevel;
   replica.s.flight.getLevel = (n) => (n < 6 ? get(n) : { columns: [] });
@@ -464,10 +469,7 @@ test("automatic v3 admission, production, validated replication and reopen throu
     assert.deepEqual(replica.policy.levels, []);
     assert.equal(replica.p.targets.config.paused, true);
     assert.equal(rep.flight.settings.maxLevel, n);
-    const audit =
-      n >= 6
-        ? await p.migration.flightCheck(n)
-        : await p.migration.freshAcceptance(n);
+    const audit = await p.migration.flightCheck(n);
     assert.equal(audit.passed, true, JSON.stringify(audit.issues));
   }
   assert.throws(() => nextIndex(p));
@@ -502,5 +504,86 @@ test("fast admission proofs reproduce SDK 5x5 windows with holes and distinct ne
   for (const row of levels) {
     const list = [...index.keys()].filter((code) => code.length === row.level);
     assert.equal(windowProof(list, index), row.windows);
+  }
+});
+
+import { operatorPage } from "../terrain/OperatorLevels.js";
+import { build_browser_mesh } from "@fracto/sdk/terrain/BrowserMesh.js";
+test("operator assigns sparse levels to either host, builds in browser, replicates both ways and reopens", async (t) => {
+  const { owner, replica, open, active, membership_revision } = await paired(t);
+  const run = owner.s.fresh.run;
+  await assert.rejects(operatorPage(owner.p, { run: "wrong", level: 0 }));
+  for (const { p } of [owner, replica]) {
+    clearInterval(p.timer);
+    await operatorPage(p, { run, level: 0 });
+    assert.ok(p.browserLimit);
+  }
+  for (const [from, to, n] of [
+    [replica, owner, 8],
+    [owner, replica, 7],
+  ]) {
+    const { p, policy, rep, peer } = from;
+    const page = await operatorPage(p, { run, level: n });
+    await operatorPage(to.p, { run, level: n, ...page, receive: true });
+    await assert.rejects(
+      operatorPage(to.p, {
+        run,
+        level: n,
+        ...page,
+        rows: [["0".repeat(n), "a".repeat(64)]],
+        receive: true,
+      }),
+    );
+    const {
+      operation: { operation },
+    } = policy.apply({
+      action: "begin",
+      levels: [n],
+      expected_revision: policy.state.revision,
+      request_id: "grant-" + n,
+      membership_revision,
+    });
+    for (const member of [policy, to.policy]) {
+      member.apply({ action: "reserve", operation });
+      policy.apply({ action: "grant", id: operation.id, member: member.id });
+    }
+    policy.apply({ action: "commit", id: operation.id });
+    for (const member of [policy, to.policy])
+      member.apply({ action: "decision", operation, phase: "committed" });
+    const task = await p.claim("browser", true);
+    assert.equal(task.work_version, 3);
+    const source = JSON.parse(p.check(task.token, "browser").json);
+    const built = await build_browser_mesh(source, task.metadata, {
+      preview: true,
+    });
+    assert.ok(built.geometry.positions.length);
+    const receipt = await p.submit(
+      task.token,
+      "browser",
+      Buffer.from(built.compressed),
+    );
+    assert.equal(receipt.window_sha256, task.window_sha256);
+    const batch = { ...rep.claim({ peer }), peer };
+    assert.equal(batch.records.length, 1);
+    const { files } = await rep.read(batch);
+    const { results } = await to.rep.receive(
+      { identity: batch.identity, files },
+      true,
+    );
+    rep.queue.finish({ peer, lease: batch.lease, results });
+    assert.ok(to.s.is_validated("0".repeat(n), batch.records[0].sha256));
+  }
+  for (const [name, { s }] of [
+    ["meshes", owner],
+    ["peer", replica],
+  ]) {
+    await s.close();
+    const reopened = await open(active, name);
+    try {
+      assert.equal(reopened.operator, true);
+      assert.equal(reopened.inventory.summary().ready, 2);
+    } finally {
+      await reopened.close();
+    }
   }
 });
