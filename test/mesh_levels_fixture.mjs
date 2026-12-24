@@ -5,6 +5,9 @@ import { DatabaseSync } from "node:sqlite";
 import express from "express";
 import { serve_fixture } from "@fracto/sdk/testing/ServiceFixture.js";
 import { LevelPolicy } from "../terrain/LevelPolicy.js";
+import { operatorPage } from "../terrain/OperatorLevels.js";
+import { source_snapshot } from "@fracto/sdk/terrain/SourceSnapshot.js";
+import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 
 if (process.argv.includes("--serve-fixture")) {
   const root = fs.mkdtempSync(
@@ -45,6 +48,44 @@ if (process.argv.includes("--serve-fixture")) {
     return policies.get(id);
   };
   await serve_fixture(express(), express, {
+    claim({ id, level, owner }) {
+      return policy(id).hasClaim(level, owner);
+    },
+    flight({ id, run, enabled }) {
+      const store = stores.get(id);
+      const db = store.journal.db;
+      store.journal.meta = new SqliteCollection(db, "meta");
+      Object.assign(store, {
+        v3: true,
+        operator: enabled,
+        fresh: { run, last: 7, counts: { 3: 20, 4: 64, 5: 206, 6: 602, 7: 1913 } },
+        flight: {
+          getLevel: (n) => ({
+            columns: [{ tiles: [{ short_code: "0".repeat(n) }] }],
+          }),
+        },
+        window_index: source_snapshot("fixture", [["010", "a".repeat(64)]]),
+        enqueue: (fn) => fn(),
+        emit() {},
+      });
+      store.production = {
+        store,
+        db,
+        ns: "fixture",
+        leases: new Map(),
+        busy: () => false,
+        targets: {
+          config: { paused: true, revision: 1 },
+          state: new Map(),
+          reset() {},
+        },
+        sync: {
+          read_tile: () =>
+            Array.from({ length: 256 }, () => Array(256).fill([0, 9])),
+        },
+      };
+      return true;
+    },
     storage({ id }) {
       const db = stores.get(id).journal.db;
       return {
@@ -69,6 +110,11 @@ if (process.argv.includes("--serve-fixture")) {
       policies.delete(id);
       stores.get(id).journal.db.close();
       stores.get(id).journal.db = open(id);
+      const store = stores.get(id);
+      if (store.production) {
+        store.production.db = store.journal.db;
+        store.journal.meta = new SqliteCollection(store.journal.db, "meta");
+      }
       return policy(id).status();
     },
     epoch({ id }) {
@@ -86,6 +132,11 @@ if (process.argv.includes("--serve-fixture")) {
       return true;
     },
     apply({ id, body, busy }) {
+      if (body.action === "operator-page") {
+        const store = stores.get(id);
+        store.levelPolicy = policy(id);
+        return operatorPage(store.production, body);
+      }
       return policy(id).apply(body, () => busy);
     },
   });

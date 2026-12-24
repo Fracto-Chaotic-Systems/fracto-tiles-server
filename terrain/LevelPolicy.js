@@ -1,4 +1,5 @@
 import { operatorPage } from "./OperatorLevels.js";
+import { takeOver, acceptTakeover } from "./OperatorTakeover.js";
 import { MeshMembership } from "./Membership.js";
 import { randomUUID } from "node:crypto";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
@@ -212,6 +213,8 @@ export class LevelPolicy {
         "grant",
         "commit",
         "reserve",
+        "takeover",
+        "accept-takeover",
       ].includes(body.action)
     )
       throw fail("mesh_membership_pending", 409);
@@ -221,11 +224,14 @@ export class LevelPolicy {
   change(body, busy) {
     const state = this.state;
     switch (body.action) {
+      case "takeover":
+        return takeOver(this, body, busy);
+      case "accept-takeover":
+        return acceptTakeover(this, body);
       case "configure": {
         const members = policy_members(body.members);
         if (
-          (this.store.freshMembers &&
-            !same(this.store.freshMembers, members)) ||
+          (this.store.freshMembers && !same(this.store.freshMembers, members)) ||
           !members.includes(this.id) ||
           state.group_id !== body.group_id ||
           (state.members &&
@@ -262,11 +268,7 @@ export class LevelPolicy {
         this.hold = null;
         return { resumed: true };
       case "activate":
-        if (
-          !state.members ||
-          state.operation_id ||
-          state.migration === "candidate"
-        )
+        if (!state.members || state.operation_id || state.migration === "candidate")
           throw fail("mesh_policy_starting", 503);
         this.ready = true;
         this.hold = null;
@@ -288,6 +290,9 @@ export class LevelPolicy {
         }
         if (state.revision !== body.expected_revision || state.operation_id)
           throw fail("mesh_assignment_changed");
+        for (const [n, handoff] of Object.entries(state.takeovers ?? {}))
+          if (!levels.includes(Number(n)) && !this.operation(handoff.id)?.delivered)
+            throw fail("mesh_takeover_pending");
         if (this.busy(busy)) throw fail("mesh_jobs_active");
         const additions = levels.filter(
           (level) =>
@@ -295,8 +300,7 @@ export class LevelPolicy {
         );
         if (
           additions.length &&
-          (!state.members ||
-            body.membership_revision !== state.membership_revision)
+          (!state.members || body.membership_revision !== state.membership_revision)
         )
           throw fail("mesh_membership_changed", 503);
         const operation = {
@@ -325,8 +329,7 @@ export class LevelPolicy {
           !state.members.includes(body.member)
         )
           throw fail("mesh_assignment_changed");
-        if (!record.grants.includes(body.member))
-          record.grants.push(body.member);
+        if (!record.grants.includes(body.member)) record.grants.push(body.member);
         this.operations.set(body.id, record);
         return { operation: record };
       }
@@ -339,8 +342,7 @@ export class LevelPolicy {
           if (record.phase !== phase) throw fail("mesh_assignment_changed");
           return { operation: record };
         }
-        if (state.operation_id !== body.id)
-          throw fail("mesh_assignment_changed");
+        if (state.operation_id !== body.id) throw fail("mesh_assignment_changed");
         if (phase === "committed") {
           if (
             record.operation.additions.length &&
@@ -366,6 +368,8 @@ export class LevelPolicy {
                 throw fail("mesh_jobs_active");
           }
           state.levels = record.operation.levels;
+          for (const level of Object.keys(state.takeovers ?? {}))
+            if (!state.levels.includes(Number(level))) delete state.takeovers[level];
           state.revision = randomUUID();
           state.migration = "complete";
         }
@@ -476,8 +480,14 @@ export function level_handler(policy, busy, production) {
       const result = policy.store.enqueue
         ? await policy.store.enqueue(run)
         : run();
-      if (["commit", "activate", "resume", "hold"].includes(req.body.action))
+      if (["commit", "activate", "resume", "hold", "takeover", "accept-takeover"].includes(req.body.action))
         production?.targets.reset();
+      if (
+        req.body.action === "accept-takeover" &&
+        production?.active &&
+        result.removed.includes(production.active.level)
+      )
+        await production.cancel(production.active.id);
       if (["activate", "resume"].includes(req.body.action))
         production?.resumePolicy?.();
       res.set("Cache-Control", "no-store").json(result);
