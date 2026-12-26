@@ -1,5 +1,5 @@
 import { operatorPage } from "./OperatorLevels.js";
-import { takeOver, acceptTakeover } from "./OperatorTakeover.js";
+import { takeOver, acceptTakeover, saveOperator } from "./OperatorTakeover.js";
 import { MeshMembership } from "./Membership.js";
 import { randomUUID } from "node:crypto";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
@@ -130,6 +130,7 @@ export class LevelPolicy {
       ...(this.store.v3 &&
         this.store.flight && {
           operator_v3: {
+            local: true,
             enabled: !!this.store.operator,
             run: this.store.fresh.run,
             counts: this.store.fresh.counts,
@@ -214,6 +215,7 @@ export class LevelPolicy {
         "commit",
         "reserve",
         "takeover",
+        "operator-save",
         "accept-takeover",
       ].includes(body.action)
     )
@@ -224,6 +226,8 @@ export class LevelPolicy {
   change(body, busy) {
     const state = this.state;
     switch (body.action) {
+      case "operator-save":
+        return saveOperator(this, body, busy);
       case "takeover":
         return takeOver(this, body, busy);
       case "accept-takeover":
@@ -407,7 +411,7 @@ export class LevelPolicy {
       throw fail("mesh_assignment_changed");
     const last = this.db.get(`sequence:${op.requester}`) || 0;
     if (body.action === "reserve") {
-      if (prior?.phase === "reserved")
+      if (prior?.phase === "reserved" || (this.store.operator && prior?.phase === "committed" && op.sequence === last))
         return { granted: true, member: this.id };
       if (prior || op.sequence <= last) throw fail("mesh_assignment_changed");
       const conflicts = op.additions.filter(
@@ -480,7 +484,7 @@ export function level_handler(policy, busy, production) {
       const result = policy.store.enqueue
         ? await policy.store.enqueue(run)
         : run();
-      if (["commit", "activate", "resume", "hold", "takeover", "accept-takeover"].includes(req.body.action))
+      if (["commit", "activate", "resume", "hold", "takeover", "accept-takeover", "operator-save"].includes(req.body.action))
         production?.targets.reset();
       if (
         req.body.action === "accept-takeover" &&

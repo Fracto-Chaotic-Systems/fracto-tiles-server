@@ -128,7 +128,7 @@ function enable(p) {
 }
 export async function operatorPage(
   p,
-  { run, level, offset = 0, rows, count, receive = false },
+  { run, level, offset = 0, rows, count, receive = false, publish = false, local = false },
 ) {
   const s = p?.store;
   if (
@@ -156,6 +156,7 @@ export async function operatorPage(
   )
     conflict();
   const pinned = s.fresh.counts[level];
+  if (publish && (!pinned || receive)) conflict();
   if (
     receive &&
     (!Number.isSafeInteger(count) ||
@@ -173,11 +174,15 @@ export async function operatorPage(
       conflict();
     return { scanned: offset + rows.length, count };
   }
-  const key = receive ? "receiving" : "preparing";
+  const key = receive ? "receiving" : publish ? "publishing" : "preparing";
   if (!offset) {
     const other = s.flight[receive ? "preparing" : "receiving"];
-    if (other?.level === level && !pinned && Date.now() - other.last < 60000)
-      conflict();
+    if (other?.level === level && !pinned) {
+      // Abandon only the unfinished incoming scan. A peer can retry later
+      // against the locally committed source hashes.
+      if (local && !receive) s.flight.receiving = null;
+      else if (Date.now() - other.last < 60000) conflict();
+    }
     const codes = receive
       ? null
       : pinned

@@ -508,6 +508,61 @@ test("fast admission proofs reproduce SDK 5x5 windows with holes and distinct ne
 });
 
 import { operatorPage } from "../terrain/OperatorLevels.js";
+
+test("a former receiver builds locally before the peer admits the level, then shares and reopens", async (t) => {
+  const { owner, replica, open, active, membership_revision } = await paired(t);
+  const { p, s, policy, rep, peer } = replica;
+  const run = s.fresh.run;
+  await operatorPage(p, { run, level: 0 });
+  s.flight.receiving = { level: 9, last: Date.now() };
+  await operatorPage(p, { run, level: 9, local: true });
+  assert.equal(s.flight.receiving, null);
+  const {
+    operation: { operation },
+  } = policy.apply({
+    action: "operator-save",
+    request_id: "local-nine",
+    levels: [9],
+    expected_revision: policy.state.revision,
+    membership_revision,
+  });
+  const task = await p.claim("browser", true);
+  clearInterval(p.timer);
+  const source = JSON.parse(p.check(task.token, "browser").json);
+  const built = await build_browser_mesh(source, task.metadata, {
+    preview: true,
+  });
+  await p.submit(task.token, "browser", Buffer.from(built.compressed));
+  await p.tick();
+  while (p.ticking) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(p.get(task.job_id).status, "completed");
+  assert.equal(owner.s.fresh.counts[9], undefined);
+  assert.equal(rep.queue.settings.status(peer).stats.pending, 1);
+  await operatorPage(owner.p, { run, level: 0 });
+  const page = await operatorPage(p, { run, level: 9, publish: true });
+  await operatorPage(owner.p, { run, level: 9, ...page, receive: true });
+  owner.policy.apply({ action: "reserve", operation });
+  owner.policy.apply({ action: "decision", operation, phase: "committed" });
+  const batch = { ...rep.claim({ peer }), peer };
+  const { files } = await rep.read(batch);
+  const { results } = await owner.rep.receive(
+    { identity: batch.identity, files },
+    true,
+  );
+  rep.queue.finish({ peer, lease: batch.lease, results });
+  assert.equal(rep.queue.settings.status(peer).stats.pending, 0);
+  assert.ok(owner.s.is_validated("000000000", batch.records[0].sha256));
+  clearInterval(owner.p.timer);
+  await owner.s.close();
+  await s.close();
+  const reopened = await open(active, "peer");
+  try {
+    assert.deepEqual(reopened.levelPolicy.state.levels, [9]);
+    assert.equal(reopened.inventory.summary().ready, 1);
+  } finally {
+    await reopened.close();
+  }
+});
 import { build_browser_mesh } from "@fracto/sdk/terrain/BrowserMesh.js";
 test("operator assigns sparse levels to either host, builds in browser, replicates both ways and reopens", async (t) => {
   const { owner, replica, open, active, membership_revision } = await paired(t);

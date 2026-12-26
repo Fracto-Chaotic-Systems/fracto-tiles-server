@@ -142,3 +142,91 @@ export function acceptTakeover(policy, body) {
   }
   return { removed: operation.additions };
 }
+
+// One local SQLite transaction. Keep a takeover separate from new coverage
+// so returning peers can match just the grants that were actually displaced.
+export function saveOperator(policy, body, busy) {
+  const { state, store, id, sql } = policy;
+  const levels = normalize_levels(body.levels);
+  const request = policy_id(body.request_id);
+  const prior = policy.operation(request);
+  if (prior) {
+    if (
+      !prior.local ||
+      JSON.stringify(prior.operation.levels) !== JSON.stringify(levels)
+    )
+      throw fail("mesh_assignment_changed");
+    return { operation: prior };
+  }
+  if (
+    !store.operator ||
+    !store.flight ||
+    !store.v3 ||
+    !policy.ready ||
+    policy.hold ||
+    !["new", "complete"].includes(state.migration) ||
+    state.operation_id ||
+    !state.members?.includes(id) ||
+    state.members.length !== 2 ||
+    !state.membership_revision ||
+    body.membership_revision !== state.membership_revision ||
+    body.expected_revision !== state.revision
+  )
+    throw fail("mesh_assignment_changed");
+  if (levels.some((n) => n < 3 || !store.fresh.counts[n]))
+    throw fail("mesh_level_not_assigned");
+  const removed = state.levels.filter((n) => !levels.includes(n));
+  if (removed.length && policy.busy(busy)) throw fail("mesh_jobs_active");
+  if (
+    removed.length &&
+    sql.prepare("SELECT 1 FROM sqlite_master WHERE name='mesh_outbox'").get()
+  ) {
+    const pending = sql.prepare(
+      "SELECT 1 FROM mesh_outbox WHERE state='pending' AND length(code)=? LIMIT 1",
+    );
+    if (removed.some((n) => pending.get(n))) throw fail("mesh_jobs_active");
+  }
+  const peer = state.members.find((member) => member !== id);
+  const displaced = levels.filter(
+    (n) => !state.levels.includes(n) && policy.hasClaim(n, peer),
+  );
+  if (displaced.length) {
+    if (state.migration === "new" && !state.levels.length)
+      state.migration = "complete";
+    takeOver(
+      policy,
+      {
+        ...body,
+        request_id: randomUUID(),
+        levels: [...state.levels, ...displaced],
+      },
+      busy,
+    );
+  }
+  const operation = {
+    id: request,
+    requester: id,
+    sequence: ++state.sequence,
+    membership_revision: state.membership_revision,
+    levels,
+    additions: levels.filter((n) => !state.levels.includes(n)),
+  };
+  if (operation.additions.length)
+    policy.participate({ action: "reserve", operation });
+  policy.participate({ action: "decision", operation, phase: "committed" });
+  for (const n of removed) {
+    if (state.takeovers) delete state.takeovers[n];
+  }
+  state.levels = levels;
+  state.migration = "complete";
+  state.revision = randomUUID();
+  const record = {
+    operation,
+    local: true,
+    phase: "committed",
+    delivered: false,
+    grants: [id],
+  };
+  policy.operations.set(request, record);
+  return { operation: record };
+}

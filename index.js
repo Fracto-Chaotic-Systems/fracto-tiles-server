@@ -194,7 +194,7 @@ app.get('/', handle_main_status)
 app.use((req, res, next) => req.path === '/' ? next() : require_enabled_user_if_configured(req, res, next))
 const mesh_operators = new Set((process.env.FRACTO_MESH_OPERATOR_IDS || '').split(',').map(id => id.trim()).filter(Boolean))
 app.get('/mesh-production', (req,res) => {
-   const {ready, stale, invalid} = mesh_inventory.inventory.summary()
+   const {ready, stale, invalid, levels} = mesh_inventory.inventory.summary()
    const principal = mesh_principal(req, res.locals.enabledUser, mesh_operators)
    res.set('Cache-Control', 'no-store').json({
       enabled: Boolean(production),
@@ -205,6 +205,7 @@ app.get('/mesh-production', (req,res) => {
       replication: mesh_inventory.flight?.replicationStatus?.(),
       allowed: Boolean(production?.browserLimit && principal),
       assigned_levels: mesh_inventory.levelPolicy.levels,
+      ...(mesh_inventory.operator && {level_inventory: levels}),
       assignment_pending: Boolean(mesh_inventory.levelPolicy.state.operation_id || mesh_inventory.levelPolicy.hold),
       ready, stale, invalid, ...production?.overview(),
    })
