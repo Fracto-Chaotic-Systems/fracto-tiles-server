@@ -5,6 +5,7 @@ import {
   compatible_meshes,
   MESH_BATCH_BYTES,
   MESH_BATCH_FILES,
+  OPERATOR_REPLICATION_FILES,
   mesh_sync_error as fail,
 } from "@fracto/sdk/terrain/SyncProtocol.js";
 import {
@@ -16,11 +17,13 @@ import { publish, digest } from "./Publication.js";
 import { ReplicationQueue } from "./ReplicationQueue.js";
 
 import { CHECK_SIZE } from "./Reconciliation.js";
-function check(records, probe = false, version) {
+function check(records, probe, version, store) {
+  const limit =
+    store.v3 && store.operator ? OPERATOR_REPLICATION_FILES : MESH_BATCH_FILES;
   if (
     !Array.isArray(records) ||
     !records.length ||
-    records.length > (probe ? CHECK_SIZE : MESH_BATCH_FILES)
+    records.length > (probe ? CHECK_SIZE : limit)
   )
     throw fail("mesh_transfer_limit", 413);
   const codes = new Set();
@@ -83,7 +86,7 @@ export class MeshReplication {
     return { ...batch, identity };
   }
   async read({ peer, lease, records }) {
-    check(records, false, this.sync.protocol_version);
+    check(records, false, this.sync.protocol_version, this.store);
     this.flight?.check({ flight: this.flight.binding }, records, true);
     const files = [];
     for (const record of records) {
@@ -285,7 +288,7 @@ export class MeshReplication {
         throw fail("invalid_mesh_request", 400);
       records = files.map((f) => f?.record);
     }
-    check(records, probe, this.sync.protocol_version);
+    check(records, probe, this.sync.protocol_version, this.store);
     this.flight?.check(identity, records, false);
     const results = [];
     for (const [i, r] of records.entries()) {

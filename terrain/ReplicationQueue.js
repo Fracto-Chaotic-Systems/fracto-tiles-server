@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import {
   MESH_BATCH_BYTES,
   MESH_BATCH_FILES,
+  OPERATOR_REPLICATION_FILES,
   mesh_sync_error as fail,
 } from "@fracto/sdk/terrain/SyncProtocol.js";
 
@@ -118,12 +119,13 @@ export class ReplicationQueue {
         `SELECT code,sha FROM mesh_outbox WHERE peer=? AND ns=? AND state='pending'
       AND due<=? AND length(code)<=? ORDER BY due,code LIMIT ?`,
       )
-      .all(peer, this.ns, now, settings.maxLevel ?? 34, settings.batch);
+      .all(peer, this.ns, now, settings.maxLevel ?? 34, settings.batch + 1);
     if (!rows.length) return { records };
     const update = this.db.prepare(
       `UPDATE mesh_outbox SET state=?,lease=?,due=?,attempts=attempts+1,updated=? WHERE peer=? AND ns=? AND code=?`,
     );
-    let bytes = 0;
+    let bytes = 0,
+      more = false;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const { code, sha } of rows) {
@@ -132,7 +134,13 @@ export class ReplicationQueue {
           update.run("superseded", null, 0, now, peer, this.ns, code);
           continue;
         }
-        if (bytes + r.compressed_bytes > MESH_BATCH_BYTES) break;
+        if (
+          records.length === settings.batch ||
+          bytes + r.compressed_bytes > MESH_BATCH_BYTES
+        ) {
+          more = true;
+          break;
+        }
         bytes += r.compressed_bytes;
         records.push({
           ...window_fields(r, this.store.inventory.profile),
@@ -151,6 +159,7 @@ export class ReplicationQueue {
     return {
       lease,
       records,
+      ...(more && this.store.v3 && this.store.operator && { more: true }),
       parallel: settings.parallel,
       retry: settings.retry,
     };
@@ -171,7 +180,10 @@ export class ReplicationQueue {
     if (
       typeof lease !== "string" ||
       !Array.isArray(results) ||
-      results.length > MESH_BATCH_FILES ||
+      results.length >
+        (this.store.v3 && this.store.operator
+          ? OPERATOR_REPLICATION_FILES
+          : MESH_BATCH_FILES) ||
       results.some(
         (r) =>
           !r ||

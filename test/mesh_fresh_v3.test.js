@@ -1050,3 +1050,99 @@ test("a writer failing before intent or rename cannot strand another publication
   );
   assert.ok(failed.every((r) => r.reason.message === "disk"));
 });
+
+test("v3 operator leases two disjoint 16-mesh batches and acknowledges them out of order", async (t) => {
+  const { owner, replica, membership_revision } = await paired(t);
+  const { s, p, rep, policy, peer } = owner;
+  const run = s.fresh.run;
+  const codes = Array.from({ length: 32 }, (_, x) => gridCode(x * 4, 0));
+  try {
+    assert.equal(rep.queue.settings.get(peer).batch, 8);
+    for (const host of [owner, replica]) {
+      await operatorPage(host.p, { run, level: 0 });
+      host.s.flight.getLevel = () => splitColumns(codes);
+      await operatorPage(host.p, { run, level: 9, local: true });
+    }
+    const {
+      operation: { operation },
+    } = policy.apply({
+      action: "begin",
+      levels: [9],
+      expected_revision: policy.state.revision,
+      request_id: "grant-batches",
+      membership_revision,
+    });
+    for (const member of [policy, replica.policy]) {
+      member.apply({ action: "reserve", operation });
+      policy.apply({ action: "grant", id: operation.id, member: member.id });
+    }
+    policy.apply({ action: "commit", id: operation.id });
+    for (const member of [policy, replica.policy])
+      member.apply({ action: "decision", operation, phase: "committed" });
+    assert.equal(rep.queue.settings.get(peer).batch, 16);
+    p.localDelay = 60000;
+    for (const code of codes) {
+      const task = await p.claim("browser", true);
+      clearInterval(p.timer);
+      assert.ok(task?.token, code);
+      const built = await build_browser_mesh(
+        JSON.parse(p.check(task.token, "browser").json),
+        task.metadata,
+      );
+      await p.submit(task.token, "browser", Buffer.from(built.compressed));
+    }
+    const first = rep.claim({ peer }),
+      second = rep.claim({ peer });
+    assert.equal(first.more, true);
+    assert.ok(!second.more);
+    assert.equal(first.records.length, 16);
+    assert.equal(second.records.length, 16);
+    assert.notEqual(first.lease, second.lease);
+    assert.deepEqual(
+      new Set([...first.records, ...second.records].map((r) => r.short_code)),
+      new Set(codes),
+    );
+    assert.equal(rep.claim({ peer }).records.length, 0);
+    assert.equal(rep.queue.settings.status(peer).stats.active, 32);
+    const oversized = [...first.records, second.records[0]];
+    await assert.rejects(
+      rep.read({ ...first, peer, records: oversized }),
+      /mesh_transfer_limit/,
+    );
+    await assert.rejects(
+      rep.read({
+        ...first,
+        peer,
+        records: first.records.map((r) => ({ ...r, bytes: 1200000 })),
+      }),
+      /mesh_transfer_limit/,
+    );
+    for (const batch of [second, first]) {
+      const { identity, records, lease } = batch;
+      const offer = await replica.rep.receive({ identity, records }, false);
+      assert.ok(offer.results.every((r) => r.status === "missing"));
+      const { files } = await rep.read({ peer, lease, records });
+      const results = [];
+      for (let i = 0; i < files.length; i += 8) {
+        const answer = await replica.rep.receive(
+          { identity, files: files.slice(i, i + 8) },
+          true,
+        );
+        results.push(...answer.results);
+      }
+      assert.ok(results.every((r) => r.status === "stored"));
+      assert.equal(rep.queue.finish({ peer, lease, results }).count, 16);
+      assert.equal(rep.queue.finish({ peer, lease, results }).count, 0);
+    }
+    assert.equal(rep.queue.settings.status(peer).stats.pending, 0);
+    assert.equal(replica.s.inventory.summary().ready, 32);
+    assert.equal(
+      replica.rep.queue.settings.status(replica.peer).stats.pending,
+      0,
+    );
+  } finally {
+    clearInterval(p.timer);
+    await owner.s.close();
+    await replica.s.close();
+  }
+});
