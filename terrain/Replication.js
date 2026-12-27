@@ -14,6 +14,7 @@ import {
 } from "@fracto/sdk/terrain/PeerValidation.js";
 import { validate_mesh_envelope } from "@fracto/sdk/terrain/Validation.js";
 import { publish, digest } from "./Publication.js";
+import { receiveFlight } from "./ReplicaReceive.js";
 import { ReplicationQueue } from "./ReplicationQueue.js";
 
 import { CHECK_SIZE } from "./Reconciliation.js";
@@ -118,11 +119,11 @@ export class MeshReplication {
     }
     return { files };
   }
-  busy(code) {
+  busy(code, ownIntent = false) {
     const job = this.production?.active;
     return (
       this.store.sync_owner ||
-      this.store.journal.pending.has(code) ||
+      (!ownIntent && this.store.journal.pending.has(code)) ||
       (job
         ? this.store.journal.db
             .prepare(
@@ -137,8 +138,12 @@ export class MeshReplication {
     if (this.busy(code)) return "retry";
     const current = this.store.inventory.get(code);
     // Offers carry no numerical data. Verify the window on receipt.
-    if (!current && this.store.window_index?.indexed?.(code) &&
-        this.store.window_index.has(code)) return "missing";
+    if (
+      !current &&
+      this.store.window_index?.indexed?.(code) &&
+      this.store.window_index.has(code)
+    )
+      return "missing";
     this.store.assert_window(code, record);
     if (
       !current ||
@@ -181,7 +186,7 @@ export class MeshReplication {
       throw error;
     }
   }
-  async storeFile({ record, data, validation }) {
+  async prepareFile({ record, data, validation }, flightPeer = false) {
     const code = record.short_code;
     if (
       typeof data !== "string" ||
@@ -199,7 +204,7 @@ export class MeshReplication {
     if (
       bytes.length !== record.bytes ||
       bytes.toString("base64") !== data ||
-      digest(bytes) !== record.sha256
+      (!this.store.inventory.windowed && digest(bytes) !== record.sha256)
     )
       throw fail("mesh_checksum_mismatch", 422);
     let metadata;
@@ -209,77 +214,83 @@ export class MeshReplication {
         bytes,
         record,
         validation,
+        flightPeer,
       ));
     else
       validate_mesh_envelope(bytes, code, this.store.journal.source_identity);
+    return { record, code, bytes, metadata };
+  }
+  async storeFile(file) {
+    const prepared = await this.prepareFile(file);
+    return this.store.enqueue(() => this.storePrepared(prepared));
+  }
+  async storePrepared({ record, code, bytes, metadata }) {
     // No network I/O or catalog scan under the owner's lock. Recheck at
     // publication because generation may have won the race since the offer.
-    return this.store.enqueue(async () => {
-      const status = await this.inspect(record);
-      if (status !== "missing") return status;
-      this.store.replicaCode = code;
-      try {
-        // Under the owner queue, reconcile a missing path or interrupted
-        // receipt only for the expected checksum. Never replace other bytes.
-        const existing = this.store.inventory.get(code);
-        if (
-          this.store.v3 &&
-          existing?.status === "stale" &&
-          existing.namespace === this.store.inventory.namespace
-        ) {
-          await publish(
-            this.sync,
-            code,
-            bytes,
-            existing.sha256,
-            () => {
-              if (this.busy(code)) throw fail("mesh_jobs_active");
-            },
-            true,
-            metadata,
-          );
-          return "stored";
-        }
-        if (this.busy(code) || (existing && existing.sha256 !== record.sha256))
-          return "retry";
-        try {
-          await this.sync.filename(code);
-        } catch (e) {
-          if (e.code !== "ENOENT") throw e;
-        }
-        const change = await this.store.observation_event(code, false, true);
-        if (this.busy(code)) return "retry";
-        if (
-          change?.record &&
-          (change.record.sha256 !== record.sha256 ||
-            change.record.status !== "ready")
-        )
-          return "conflict";
-        if (change) await this.store.journal.append(change);
-        if (this.store.inventory.has(code)) {
-          if (metadata) await this.store.pin_sources(metadata);
-          await this.store.confirm_validation_file(code, record.sha256);
-          return "duplicate";
-        }
+    const status = await this.inspect(record);
+    if (status !== "missing") return status;
+    this.store.replicaCode = code;
+    try {
+      // Under the owner queue, reconcile a missing path or interrupted
+      // receipt only for the expected checksum. Never replace other bytes.
+      const existing = this.store.inventory.get(code);
+      if (
+        this.store.v3 &&
+        existing?.status === "stale" &&
+        existing.namespace === this.store.inventory.namespace
+      ) {
         await publish(
           this.sync,
           code,
           bytes,
-          undefined,
+          existing.sha256,
           () => {
             if (this.busy(code)) throw fail("mesh_jobs_active");
           },
           true,
-          metadata ?? record,
+          metadata,
         );
         return "stored";
-      } catch (e) {
-        if (e.message === "unindexed mesh exists") return "conflict";
-        throw e;
-      } finally {
-        delete this.store.replicaCode;
       }
-    });
+      if (this.busy(code) || (existing && existing.sha256 !== record.sha256))
+        return "retry";
+      try {
+        await this.sync.filename(code);
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+      const change = await this.store.observation_event(code, false, true);
+      if (this.busy(code)) return "retry";
+      if (
+        change?.record &&
+        (change.record.sha256 !== record.sha256 ||
+          change.record.status !== "ready")
+      )
+        return "conflict";
+      if (change) await this.store.journal.append(change);
+      if (this.store.inventory.has(code)) {
+        if (metadata) await this.store.pin_sources(metadata);
+        await this.store.confirm_validation_file(code, record.sha256);
+        return "duplicate";
+      }
+      await publish(
+        this.sync,
+        code,
+        bytes,
+        undefined,
+        () => {
+          if (this.busy(code)) throw fail("mesh_jobs_active");
+        },
+        true,
+        metadata ?? record,
+      );
+      return "stored";
+    } catch (e) {
+      if (e.message === "unindexed mesh exists") return "conflict";
+      throw e;
+    } finally {
+      delete this.store.replicaCode;
+    }
   }
   async receive({ identity, records, files }, write, probe = false) {
     compatible_meshes(this.sync.identity(), identity);
@@ -290,6 +301,8 @@ export class MeshReplication {
     }
     check(records, probe, this.sync.protocol_version, this.store);
     this.flight?.check(identity, records, false);
+    if (write && this.flight && this.store.v3)
+      return receiveFlight(this, identity, files);
     const results = [];
     for (const [i, r] of records.entries()) {
       let status;

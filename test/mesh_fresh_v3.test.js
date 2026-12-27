@@ -1051,46 +1051,69 @@ test("a writer failing before intent or rename cannot strand another publication
   assert.ok(failed.every((r) => r.reason.message === "disk"));
 });
 
-test("v3 operator leases two disjoint 16-mesh batches and acknowledges them out of order", async (t) => {
+async function prepareDelivery(t, codes) {
   const { owner, replica, membership_revision } = await paired(t);
   const { s, p, rep, policy, peer } = owner;
   const run = s.fresh.run;
+  t.after(() => clearInterval(p.timer));
+  assert.equal(rep.queue.settings.get(peer).batch, 8);
+  for (const host of [owner, replica]) {
+    await operatorPage(host.p, { run, level: 0 });
+    host.s.flight.getLevel = () => splitColumns(codes);
+    await operatorPage(host.p, { run, level: 9, local: true });
+  }
+  const {
+    operation: { operation },
+  } = policy.apply({
+    action: "begin",
+    levels: [9],
+    expected_revision: policy.state.revision,
+    request_id: "grant-batches",
+    membership_revision,
+  });
+  for (const member of [policy, replica.policy]) {
+    member.apply({ action: "reserve", operation });
+    policy.apply({ action: "grant", id: operation.id, member: member.id });
+  }
+  policy.apply({ action: "commit", id: operation.id });
+  for (const member of [policy, replica.policy])
+    member.apply({ action: "decision", operation, phase: "committed" });
+  assert.equal(rep.queue.settings.get(peer).batch, 16);
+  p.localDelay = 60000;
+  for (const code of codes) {
+    const task = await p.claim("browser", true);
+    clearInterval(p.timer);
+    assert.ok(task?.token, code);
+    const built = await build_browser_mesh(
+      JSON.parse(p.check(task.token, "browser").json),
+      task.metadata,
+    );
+    await p.submit(task.token, "browser", Buffer.from(built.compressed));
+  }
+  return { owner, replica };
+}
+
+async function deliveryFixture(t, spacing = 1) {
+  // Cleanup callbacks run in registration order on Windows.
+  let pair;
+  t.after(async () => {
+    if (pair) for (const host of Object.values(pair)) await host.s.close();
+  });
+  pair = await prepareDelivery(
+    t,
+    Array.from({ length: 8 }, (_, i) => gridCode(i * spacing, 0)),
+  );
+  const { owner, replica } = pair;
+  const batch = owner.rep.claim({ peer: owner.peer });
+  const { files } = await owner.rep.read({ ...batch, peer: owner.peer });
+  return { replica, batch, files };
+}
+
+test("v3 operator leases two disjoint 16-mesh batches and acknowledges them out of order", async (t) => {
   const codes = Array.from({ length: 32 }, (_, x) => gridCode(x * 4, 0));
+  const { owner, replica } = await prepareDelivery(t, codes);
+  const { p, rep, peer } = owner;
   try {
-    assert.equal(rep.queue.settings.get(peer).batch, 8);
-    for (const host of [owner, replica]) {
-      await operatorPage(host.p, { run, level: 0 });
-      host.s.flight.getLevel = () => splitColumns(codes);
-      await operatorPage(host.p, { run, level: 9, local: true });
-    }
-    const {
-      operation: { operation },
-    } = policy.apply({
-      action: "begin",
-      levels: [9],
-      expected_revision: policy.state.revision,
-      request_id: "grant-batches",
-      membership_revision,
-    });
-    for (const member of [policy, replica.policy]) {
-      member.apply({ action: "reserve", operation });
-      policy.apply({ action: "grant", id: operation.id, member: member.id });
-    }
-    policy.apply({ action: "commit", id: operation.id });
-    for (const member of [policy, replica.policy])
-      member.apply({ action: "decision", operation, phase: "committed" });
-    assert.equal(rep.queue.settings.get(peer).batch, 16);
-    p.localDelay = 60000;
-    for (const code of codes) {
-      const task = await p.claim("browser", true);
-      clearInterval(p.timer);
-      assert.ok(task?.token, code);
-      const built = await build_browser_mesh(
-        JSON.parse(p.check(task.token, "browser").json),
-        task.metadata,
-      );
-      await p.submit(task.token, "browser", Buffer.from(built.compressed));
-    }
     const first = rep.claim({ peer }),
       second = rep.claim({ peer });
     assert.equal(first.more, true);
@@ -1145,4 +1168,237 @@ test("v3 operator leases two disjoint 16-mesh batches and acknowledges them out 
     await owner.s.close();
     await replica.s.close();
   }
+});
+
+test("flight receiver groups fresh publications, learns only missing sources and reports stage timings", async (t) => {
+  const { replica, batch, files } = await deliveryFixture(t);
+  const { s, rep, p } = replica;
+  const { sync } = rep;
+  const calls = [];
+  const read = sync.read_tile;
+  sync.read_tile = async (code) => {
+    calls.push(code);
+    return read(code);
+  };
+  const deliver = (files) =>
+    rep.receive({ identity: batch.identity, files }, true);
+  const append = s.journal.append_many.bind(s.journal);
+  const commits = [];
+  s.journal.append_many = async (events) => {
+    commits.push(events.map((e) => e.type));
+    return append(events);
+  };
+  const targets = new Set();
+  const original = sync.publish_file;
+  let parallel = 0,
+    peak = 0,
+    stamped = 0;
+  sync.publish_file = async (...args) => {
+    targets.add(args[0]);
+    peak = Math.max(peak, ++parallel);
+    try {
+      const stat = await original(...args);
+      if (stat?.ino) stamped++;
+      return stat;
+    } finally {
+      parallel--;
+    }
+  };
+  const oldRead = sync.read_bytes;
+  sync.read_bytes = async () => {
+    throw Error("fresh delivery should not read back files");
+  };
+  const sizes = [];
+  const capacity = sync.capacity;
+  sync.capacity = (root, bytes) => {
+    sizes.push(bytes);
+    return capacity(root, bytes);
+  };
+  const readFile = fs.readFile;
+  const disk = t.mock.method(fs, "readFile", async (filename, ...args) => {
+    if (targets.has(filename)) throw Error("unexpected inventory readback");
+    return readFile(filename, ...args);
+  });
+  const result = await deliver(files);
+  disk.mock.restore();
+  assert.deepEqual(
+    result.results.map((r) => r.status),
+    Array(8).fill("stored"),
+  );
+  sync.read_bytes = oldRead;
+  assert.equal(peak, 8);
+  assert.equal(stamped, 8);
+  assert.deepEqual(sizes, [files.reduce((n, f) => n + f.record.bytes, 0)]);
+  assert.deepEqual(
+    commits.map((c) => c.length),
+    [8, 16],
+  );
+  assert.ok(commits[0].every((k) => k === "begin"));
+  assert.equal(commits[1].filter((k) => k === "validated").length, 8);
+  assert.equal(s.replicaCodes, undefined);
+  assert.equal(rep.queue.settings.status(replica.peer).stats.pending, 0);
+  assert.equal(new Set(calls).size, 8);
+  assert.equal(calls.length, 8);
+  const metrics = p.metrics
+    .snapshot()
+    .streams.find((s) => s.worker === "replica");
+  assert.equal(metrics.received, 8);
+  assert.equal(metrics.created, 0);
+  for (const key of [
+    "validation_ms",
+    "queue_ms",
+    "preconditions_ms",
+    "capacity_ms",
+    "intent_ms",
+    "receipt_ms",
+    "publication_ms",
+    "total_ms",
+  ])
+    assert.equal(metrics.timings[key].n, 1, key);
+  assert.equal(metrics.timings.publish_ms.n, 8);
+  assert.equal(metrics.timings.observation_ms.n, 8);
+  const code = files[0].record.short_code;
+  await fs.unlink(await sync.filename(code));
+  // An already pinned window can be restored while the tile source is offline.
+  sync.read_tile = async () => {
+    throw Error("unexpected source read");
+  };
+  assert.equal((await deliver([files[0]])).results[0].status, "stored");
+  assert.ok(
+    (await deliver(files)).results.every((r) => r.status === "duplicate"),
+  );
+  assert.equal(rep.queue.settings.status(replica.peer).stats.pending, 0);
+  assert.ok(s.is_validated(code));
+});
+
+test("flight receiver isolates bad members, interrupted writes and conflicting replacements", async (t) => {
+  const { replica, batch, files } = await deliveryFixture(t, 4);
+  const { s, rep } = replica,
+    { sync } = rep;
+  const deliver = (files) =>
+    rep.receive({ identity: batch.identity, files }, true);
+  const codes = files.map((f) => f.record.short_code);
+  const wrong = {
+    ...files[0],
+    validation: { ...files[0].validation, namespace: "wrong" },
+  };
+  await assert.rejects(deliver([wrong]), /invalid_mesh_file/);
+  await assert.rejects(
+    deliver([{ ...files[0], validation: undefined }]),
+    /invalid_mesh_file/,
+  );
+  await assert.rejects(
+    rep.receive({ identity: { ...batch.identity, flight: {} }, files }, true),
+    /mesh_flight_mismatch/,
+  );
+  const bad = Buffer.from(files[1].data, "base64");
+  bad[0] ^= 1;
+  await assert.rejects(
+    deliver([{ ...files[1], data: bad.toString("base64") }]),
+    /mesh_checksum_mismatch/,
+  );
+  const forged = { ...files[1], data: bad.toString("base64") };
+  const { createHash } = await import("node:crypto");
+  const sha256 = createHash("sha256").update(bad).digest("hex");
+  forged.record = { ...forged.record, sha256 };
+  forged.validation = { ...forged.validation, sha256 };
+  await assert.rejects(deliver([forged]), /invalid_mesh_file/);
+  const read = sync.read_tile;
+  sync.read_tile = async (c) => (c === codes[2] ? null : read(c));
+  const original = sync.publish_file;
+  const names = await Promise.all(codes.map((c) => sync.filename(c, true)));
+  sync.publish_file = async (...args) => {
+    if (args[0] === names[3]) throw Error("failed before rename");
+    const stat = await original(...args);
+    if (args[0] === names[4]) throw Error("lost after rename");
+    if (args[0] === names[5]) await fs.writeFile(args[0], "conflict");
+    return stat;
+  };
+  const { results } = await deliver([wrong, forged, ...files.slice(2)]);
+  assert.deepEqual(
+    results.map((r) => r.status),
+    [...Array(6).fill("retry"), "stored", "stored"],
+  );
+  assert.equal(s.journal.pending.size, 0);
+  assert.equal(s.replicaCodes, undefined);
+  for (const c of codes.slice(0, 6)) assert.equal(s.is_validated(c), false);
+  sync.read_tile = read;
+  sync.publish_file = original;
+  const retry = await deliver(files);
+  assert.deepEqual(
+    retry.results.map((r) => r.status),
+    [
+      "stored",
+      "stored",
+      "stored",
+      "stored",
+      "duplicate",
+      "conflict",
+      "duplicate",
+      "duplicate",
+    ],
+  );
+  assert.equal(await fs.readFile(names[5], "utf8"), "conflict");
+  assert.equal(rep.queue.settings.status(replica.peer).stats.pending, 0);
+});
+
+test("receiver leaves a recoverable intent if a group loses its receipt transaction", async (t) => {
+  const { replica, batch, files } = await deliveryFixture(t);
+  const { s, rep } = replica;
+  const deliver = () => rep.receive({ identity: batch.identity, files }, true);
+  const append = s.journal.append_many.bind(s.journal);
+  s.journal.append_many = async (events) => {
+    if (events.some((e) => e.type === "validated"))
+      throw Error("commit interrupted");
+    return append(events);
+  };
+  assert.ok((await deliver()).results.every((r) => r.status === "retry"));
+  assert.equal(s.journal.pending.size, 8);
+  assert.equal(s.replicaCodes, undefined);
+  s.journal.append_many = append;
+  await s.recover_pending();
+  assert.equal(s.journal.pending.size, 0);
+  assert.ok((await deliver()).results.every((r) => r.status === "duplicate"));
+  for (const f of files)
+    assert.ok(s.is_validated(f.record.short_code, f.record.sha256));
+  assert.equal(rep.queue.settings.status(replica.peer).stats.pending, 0);
+});
+
+test("receiver checks local numerical identity and ownership through publication", async (t) => {
+  const { replica, batch, files } = await deliveryFixture(t, 4);
+  const { s, rep } = replica,
+    { sync } = rep;
+  const deliver = (f) =>
+    rep.receive({ identity: batch.identity, files: [f] }, true);
+  const code = files[0].record.short_code;
+  const read = sync.read_tile;
+  sync.read_tile = (c) =>
+    c === code
+      ? Array.from({ length: 256 }, () => Array(256).fill([0, 300]))
+      : read(c);
+  assert.equal((await deliver(files[0])).results[0].status, "retry");
+  assert.equal(s.inventory.has(code), false);
+  assert.equal(s.journal.pending.size, 0);
+  sync.read_tile = read;
+  const publish = sync.publish_file;
+  sync.publish_file = async (...args) => {
+    s.sync_owner = "changed";
+    try {
+      return await publish(...args);
+    } finally {
+      delete s.sync_owner;
+    }
+  };
+  assert.equal((await deliver(files[1])).results[0].status, "retry");
+  assert.equal(s.is_validated(files[1].record.short_code), false);
+  assert.equal(s.journal.pending.size, 0);
+  sync.publish_file = publish;
+  const capacity = sync.capacity;
+  sync.capacity = async () => {
+    throw Error("low space");
+  };
+  assert.equal((await deliver(files[1])).results[0].status, "retry");
+  assert.equal(s.journal.pending.size, 0);
+  sync.capacity = capacity;
+  assert.equal((await deliver(files[1])).results[0].status, "stored");
 });

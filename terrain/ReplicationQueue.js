@@ -33,6 +33,7 @@ export class ReplicationQueue {
       Number(
         !store.sync_owner &&
           store.replicaCode !== code &&
+          !store.replicaCodes?.has(code) &&
           (!flight || flight.eligible(code)),
       ),
     );

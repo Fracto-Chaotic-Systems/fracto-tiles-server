@@ -531,3 +531,37 @@ test("online validation reuses only matching v3 snapshot sources and keeps audit
   await verify(await transfer(tiles));
   assert.equal(reads, count * 3);
 });
+
+test("online v3 source cache retains 125 numerical tiles and evicts beyond 128", async (t) => {
+  const tileData = tile(19);
+  const center = (x) =>
+    Array.from(
+      { length: 9 },
+      (_, i) => ((x >> (8 - i)) & 1) + 2 * ((32 >> (8 - i)) & 1),
+    ).join("");
+  const centers = [8, 16, 24, 32, 40, 48].map(center);
+  const tiles = new Map();
+  for (const c of centers) {
+    tiles.set(c, tileData);
+    for (const slot of tone_layout_v3(c).slots)
+      tiles.set(slot.short_code, tileData);
+  }
+  const { sync } = await lab(t, tiles);
+  let reads = 0;
+  sync.read_tile = (c) => {
+    reads++;
+    return tiles.get(c);
+  };
+  const verify = async (c) => {
+    const f = await transfer(tiles, c);
+    await sync.validate(c, Buffer.from(f.data, "base64"), f.record);
+  };
+  for (const c of centers.slice(0, 5)) await verify(c);
+  assert.equal(reads, 125);
+  await verify(centers[0]);
+  assert.equal(reads, 125);
+  await verify(centers[5]);
+  assert.equal(reads, 150);
+  await verify(centers[1]);
+  assert.ok(reads > 150);
+});

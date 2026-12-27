@@ -295,6 +295,34 @@ may store levels it does not generate. No existing file is overwritten and
 there is no historical backfill. Run the root test:mesh-sync suite for
 isolated two-peer, restart, integrity, conflict and authorization checks.
 
+## Automatic v3 receipt processing
+
+ReplicaReceive.js runs only after the authenticated flight route checks the
+peer, level claim and flight identity. Require the owner's exact validation
+receipt, hash the compressed payload once and decode its bounded compact
+envelope. Locally pinned source digests verify the complete window. Unseen
+indexed sources are read locally and shared across concurrent validations.
+A malformed file or mismatched source cannot acquire a receipt. Numerical
+reconstruction remains available through an independent audit.
+
+Fresh files share the inventory queue, aggregate capacity check and two
+journal transactions per group of up to eight. Each temporary file is
+flushed before replacement. The final observation can reuse verified
+metadata if the intent and the renamed file's device, inode, size and
+modification time agree. A changed stamp or interrupted write uses disk
+observation. Acknowledgement follows the durable validation receipt.
+Existing files, stale repairs and orphan recovery use individual checks.
+Replica receipts never enqueue a return delivery.
+
+The mesh-production response exposes bounded 15-minute timing samples in
+`performance.streams` under worker `replica`. Mixed-level groups use level
+zero. Group timings cover validation, queue wait, preconditions, capacity,
+publication and total wall time. Intent and receipt timings measure the two
+journal writes. Per-file publish, observation and commit timings overlap
+the group publication time. Do not sum them. Counts distinguish received,
+reused, retried and rejected files. Received meshes do not increase local
+creation rates. The wire format and retry protocol are unchanged.
+
 ## Automatic reconciliation
 
 Reconciliation.js maintains mesh_publications in the same transaction as

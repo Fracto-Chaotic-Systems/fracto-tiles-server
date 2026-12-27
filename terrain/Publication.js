@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
 import { validation_version } from "@fracto/sdk/terrain/InventoryJournal.js";
 import { trace_activity } from "@fracto/sdk/utils/TelemetryContext.js";
@@ -56,14 +57,15 @@ export async function publish(
   beforeRename,
   metrics,
   append,
+  replica,
 ) {
   const { store } = sync,
-    name = await sync.filename(code, true);
+    name = replica?.filename ?? (await sync.filename(code, true));
   if (store.inventory.windowed) {
     store.assert_window(code, window_record);
     await store.pin_sources(window_record);
   }
-  await sync.capacity(store.root, bytes.length);
+  if (!replica) await sync.capacity(store.root, bytes.length);
   if (store.journal.pending.has(code)) reject("pending publication");
   if (expected) {
     if (
@@ -74,15 +76,16 @@ export async function publish(
     await preserve_original(sync, name, expected);
   } else {
     if (store.inventory.has(code)) reject("mesh exists");
-    try {
-      await sync.read_bytes(name);
-      reject("unindexed mesh exists");
-    } catch (e) {
-      if (e.code !== "ENOENT") throw e;
-    }
+    if (!replica)
+      try {
+        await sync.read_bytes(name);
+        reject("unindexed mesh exists");
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
   }
   guard();
-  const sha = digest(bytes);
+  const sha = replica?.sha256 ?? digest(bytes);
   const write =
     append ??
     ((events) =>
@@ -93,7 +96,7 @@ export async function publish(
     store.intent(
       code,
       window_record && { ...window_record, sha256: sha },
-      validated && !store.replicaCode && !store.sync_owner,
+      validated && !replica && !store.replicaCode && !store.sync_owner,
     ),
   ]);
   // A repair can be paused or lose ownership while its temporary file is
@@ -111,7 +114,8 @@ export async function publish(
           }
         } else {
           try {
-            await sync.read_bytes(name);
+            if (replica) await lstat(name);
+            else await sync.read_bytes(name);
             reject("unindexed mesh exists");
           } catch (error) {
             if (error.code !== "ENOENT") throw error;
@@ -120,12 +124,16 @@ export async function publish(
         await beforeRename?.();
       }
     : beforeRename;
-  let replaced = false;
+  let replaced = false,
+    written;
   const started = performance.now();
   try {
-    await trace_activity(
+    written = await trace_activity(
       "mesh.publish",
-      () => durable_replace(name, bytes, finalGuard),
+      () =>
+        replica
+          ? sync.publish_file(name, bytes, finalGuard, true)
+          : durable_replace(name, bytes, finalGuard),
       {
         bytes: bytes.length,
       },
@@ -133,7 +141,21 @@ export async function publish(
     replaced = true;
     metrics?.record("publish_ms", performance.now() - started);
   } finally {
-    const event = await store.observation_event(code, true, true);
+    const observation = performance.now();
+    const event = await store.observation_event(
+      code,
+      true,
+      true,
+      replica && replaced && written
+        ? {
+            stat: written,
+            metadata: window_record,
+            bytes: bytes.length,
+            sha256: sha,
+          }
+        : undefined,
+    );
+    metrics?.record("observation_ms", performance.now() - observation);
     if (
       replaced &&
       validated &&

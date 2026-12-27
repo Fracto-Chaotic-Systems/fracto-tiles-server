@@ -272,6 +272,9 @@ export class MeshFileSync {
     };
   }
   async filename(code, create = false) {
+    return (await this.destination(code, create)).filename;
+  }
+  async destination(code, create = false) {
     let relative;
     try {
       relative = mesh_relative_path(code, this.store.layout);
@@ -296,10 +299,11 @@ export class MeshFileSync {
       const stat = await fs.lstat(filename);
       if (!stat.isFile() || stat.isSymbolicLink())
         throw fail("unsafe_mesh_path");
+      return { filename, exists: true };
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
+      return { filename, exists: false };
     }
-    return filename;
   }
   async read_bytes(filename) {
     const handle = await fs.open(
@@ -315,7 +319,7 @@ export class MeshFileSync {
       await handle.close();
     }
   }
-  async validate(code, data, expected, validation) {
+  async validate(code, data, expected, validation, flightPeer = false) {
     if (data.length > MAX_MESH_BYTES) throw fail("mesh_file_limit", 413);
     if (sha(data) !== expected.sha256 || data.length !== expected.bytes)
       throw fail("mesh_checksum_mismatch", 422);
@@ -333,6 +337,7 @@ export class MeshFileSync {
         record: expected,
         read_tile: this.read_tile,
         reuse_sources: true,
+        peerValidated: flightPeer && this.store.v3 && validation !== undefined,
         trusted:
           this.store.is_validated(code, expected.sha256) ||
           (!this.store.v3 &&

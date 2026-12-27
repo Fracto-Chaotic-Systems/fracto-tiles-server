@@ -25,6 +25,7 @@ class Series {
   read(now, elapsed) {
     const counts = {
       created: 0,
+      received: 0,
       reused: 0,
       failed: 0,
       retries: 0,

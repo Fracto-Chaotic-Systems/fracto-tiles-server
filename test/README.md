@@ -1,4 +1,9 @@
 
+The automatic v3 receiver fixtures in `mesh_fresh_v3.test.js` exercise
+production peer receipts, shared publications, failure isolation and crash
+recovery with temporary SQLite stores. `mesh_v3_pipeline.test.js` checks
+the source cache, snapshot changes and independent validation paths.
+
 `telemetry_load_fixture.mjs` is an explicit authenticated fixture executable for
 representative telemetry validation. It uses the configured remote tile source,
 an isolated writable cache, actual Production/Compute workers and the durable
