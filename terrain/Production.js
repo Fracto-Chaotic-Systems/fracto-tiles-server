@@ -26,7 +26,7 @@ import {
   write_terrain_manifest,
 } from "@fracto/sdk/terrain/Cache.js";
 import { LegacyRecovery } from "./LegacyRecovery.js";
-import { digest, publish, reject } from "./Publication.js";
+import { digest, publish, publish_group, reject } from "./Publication.js";
 import { MAX_MESH_BYTES } from "./Sync.js";
 
 export class Production {
@@ -52,7 +52,7 @@ export class Production {
     this.browserClaims = new BrowserClaims(() =>
       Math.min(
         this.browserLimit -
-          [...this.leases.values()].filter((l) => l.user !== "local").length,
+          this.buildingClients(),
         8 - this.leases.size,
       ),
     );
@@ -372,6 +372,7 @@ export class Production {
   }
   retry(l, diagnostic = "lease_expired") {
     if (!this.leases.delete(l.token)) return;
+    this.affinity?.delete(l.user);
     l.telemetry?.error(Error(), {
       reason:
         diagnostic === "lease_expired" ? "lease_expired" : "attempt_retry",
@@ -467,7 +468,9 @@ export class Production {
     const leases = [...this.leases.values()].filter(
       (l) => l.until > this.now() || l.committing,
     );
-    const live = leases.filter((l) => l.user !== "local");
+    const live = [
+      ...new Set(leases.map((l) => l.user).filter((user) => user !== "local")),
+    ];
     const job = j
       ? {
           ...this.get(j.id),
@@ -516,7 +519,7 @@ export class Production {
       () => {
         if (options.allowed && !options.allowed())
           throw Object.assign(Error("worker access changed"), { status: 403 });
-        return this.claim(user, automate, true);
+        return this.claim(user, automate, true, options.pipeline);
       },
       {
         ...options,
@@ -540,6 +543,10 @@ export class Production {
             .stream(code.length, "source")
             .time("source_ms", () => this.sync.read_tile(code)),
         shared: this.store.v3,
+        ...(this.store.operator && this.store.v3 && {
+          capacity: 64 * Math.min(3, this.browserLimit + 1),
+          cache_bytes: 128 * 1024 ** 2 * Math.min(3, this.browserLimit + 1),
+        }),
         retain_json: !this.store.v3 || this.store.operator,
         expected_digest: this.store.v3
           ? index.observe ?? ((code) => index.digest(code))
@@ -553,7 +560,7 @@ export class Production {
     l.metrics.record("window_ms", performance.now() - started);
     l.metadata = l.window.metadata;
     l.sha = l.metadata.source_sha256;
-    if (l.user !== "local") l.json = window_source_json(l.window);
+    if (l.user !== "local" && !l.pipeline) l.json = window_source_json(l.window);
     l.prepared = performance.now();
     this.check(l.token, l.user);
     l.telemetry.event("started", {
@@ -562,6 +569,7 @@ export class Production {
     });
     return {
       token: l.token,
+      ...(l.pipeline && { pipeline: true }),
       job_id: l.job.id,
       scope: l.job.plan.region.scope,
       metadata: structuredClone(l.metadata),
@@ -575,7 +583,88 @@ export class Production {
       prepare_ms: performance.now() - started,
     };
   }
-  async claim(user, automate = false, scheduled = false) {
+  queuePublication(l, size, action) {
+    if (
+      !this.store.operator ||
+      !this.store.v3 ||
+      l.expected ||
+      l.job.plan.repair
+    )
+      return this.store.enqueue(() => action());
+    // Reserve the queue position immediately, including during shutdown.
+    // Collect nearby commits while another inventory operation is in flight.
+    let group = this.publications;
+    if (!group || group.actions.length >= 4) {
+      group = this.publications = { actions: [], bytes: 0 };
+      group.result = this.store.enqueue(async () => {
+        if (this.leases.size > 1 && group.actions.length === 1)
+          await new Promise((resolve) => setTimeout(resolve, 8));
+        if (this.publications === group) this.publications = null;
+        if (group.actions.length > 1)
+          await this.sync.capacity(this.store.root, group.bytes);
+        return publish_group(this.store.journal, group.actions);
+      });
+    }
+    group.bytes += size;
+    const index = group.actions.push(action) - 1;
+    return group.result.then((results) => {
+      const outcome = results[index];
+      if (outcome.status === "rejected") throw outcome.reason;
+      return outcome.value;
+    });
+  }
+  buildingClients() {
+    return [...this.leases.values()].filter(
+      (l) => l.user !== "local" && !(l.pipeline && l.committing),
+    ).length;
+  }
+  pendingRow(j, user) {
+    const query = this.db.prepare(
+      "SELECT * FROM production_tiles WHERE job=? AND state='pending' AND (attempts<2 OR ?=1) AND code GLOB ? AND idx BETWEEN ? AND ? ORDER BY idx LIMIT 1",
+    );
+    const take = ([first, last]) =>
+      query.get(
+        j.id,
+        user === "local" ? 1 : 0,
+        user === "local" ? "*" : this.browserPrefix + "*",
+        first,
+        last,
+      );
+    const blocks = j.plan.blocks;
+    if (!blocks?.length) return take([0, j.total - 1]);
+    if (this.affinityJob !== j.id) {
+      this.affinityJob = j.id;
+      this.affinity = new Map();
+    }
+    const now = this.now();
+    const occupied = new Set();
+    for (const [owner, entry] of this.affinity) {
+      if (entry.until <= now) this.affinity.delete(owner);
+      else if (owner !== user) occupied.add(entry.block);
+    }
+    const own = this.affinity.get(user)?.block;
+    this.affinity.delete(user);
+    // Preferences never lock work. Share the last active blocks immediately.
+    for (const block of [
+      own,
+      ...blocks.filter((b) => b !== own && !occupied.has(b)),
+    ]) {
+      if (!block) continue;
+      const row = take(block);
+      if (row) {
+        this.affinity.set(user, { block, until: now + this.leaseMs });
+        return row;
+      }
+    }
+    return take([0, j.total - 1]);
+  }
+  async claim(user, automate = false, scheduled = false, pipeline = false) {
+    pipeline = !!(
+      pipeline &&
+      this.store.operator &&
+      this.store.v3 &&
+      user !== "local"
+    );
     if (this.store.v3 && !this.store.operator && user !== "local") return null;
     // Immediate legacy requests cannot jump ahead of waiting browsers.
     if (user !== "local" && !scheduled && this.browserClaims.activeRequests) {
@@ -592,11 +681,7 @@ export class Production {
       }
       return null;
     }
-    if (
-      user !== "local" &&
-      [...this.leases.values()].filter((l) => l.user !== "local").length >=
-        this.browserLimit
-    )
+    if (user !== "local" && this.buildingClients() >= this.browserLimit)
       return null;
     if (automate && this.browserPrefix && !this.active) return null;
     if (automate && !this.active) await this.targets.discover();
@@ -610,17 +695,23 @@ export class Production {
     )
       return null;
     this.store.levelPolicy?.require(j.level);
-    if ([...this.leases.values()].some((l) => l.user === user))
-      reject("worker already active", 429);
-    const row = this.db
-      .prepare(
-        "SELECT * FROM production_tiles WHERE job=? AND state='pending' AND (attempts<2 OR ?=1) AND code GLOB ? ORDER BY idx LIMIT 1",
-      )
-      .get(
-        j.id,
-        user === "local" ? 1 : 0,
-        user === "local" ? "*" : this.browserPrefix + "*",
-      );
+    const mine = [...this.leases.values()].filter((l) => l.user === user);
+    if (
+      user !== "local" &&
+      !mine.length &&
+      new Set(
+        [...this.leases.values()]
+          .map((l) => l.user)
+          .filter((u) => u !== "local"),
+      ).size >= this.browserLimit
+    )
+      return null;
+    if (mine.length) {
+      if (!pipeline || !mine.every((l) => l.pipeline))
+        reject("worker already active", 429);
+      if (mine.length > 1 || !mine[0].committing) return null;
+    }
+    const row = this.pendingRow(j, user);
     if (!row) return null;
     const code = row.code,
       token = randomUUID(),
@@ -645,6 +736,7 @@ export class Production {
       }),
       token,
       user,
+      pipeline,
       policy_revision: this.store.levelPolicy?.state.revision,
       job: j,
       row,
@@ -738,6 +830,7 @@ export class Production {
         const notify = user !== "local" &&
           !this.failures.knownSource(source_code, j.plan.failure_retry ? j.id : null);
         // Commit the incident and job outcome before notifying the claiming browser.
+        this.affinity?.delete(user);
         this.complete(l, "failed", {source_code, diagnostic});
         return notify
           ? {source_failure:{code, source_code, diagnostic}}
@@ -823,6 +916,7 @@ export class Production {
     const l = this.check(token, user);
     if (l.committing) reject("commit in progress");
     l.committing = true;
+    if (l.pipeline) this.browserClaims.wake(true);
     if (l.prepared && user !== "local")
       l.metrics.record("browser_turnaround_ms", performance.now() - l.prepared);
     l.telemetry?.event("result_received", { bytes: bytes.length });
@@ -883,7 +977,7 @@ export class Production {
         };
       }
       const queued = performance.now();
-      return await this.store.enqueue(async () => {
+      return await this.queuePublication(l, bytes.length, async append => {
         l.metrics.record("commit_wait_ms", performance.now() - queued);
         await l.telemetry.run(() =>
           publish(
@@ -907,6 +1001,7 @@ export class Production {
             l.window?.metadata,
             l.window ? () => this.check(token, user, l.row.code) : undefined,
             l.metrics,
+            append,
           ),
         );
         this.complete(l, "created", result);

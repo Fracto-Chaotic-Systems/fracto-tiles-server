@@ -1376,3 +1376,49 @@ test("paired flight backfills validated roots, resumes lost acknowledgements and
   assert.equal(stats.pending, 0);
   assert.ok(stats.bytes > 0);
 });
+
+test("v3 source deltas require negotiation and stay inside the leased window", async (t) => {
+  const { create_window_reader_v3 } =
+    await import("@fracto/sdk/terrain/Window.js");
+  const read = create_window_reader_v3({
+    source_generation: "test",
+    has: (code) => ["000", "001"].includes(code),
+    retain_json: true,
+    read_tile: () => Array.from({ length: 256 }, () => Array(256).fill([1, 2])),
+  });
+  const window = await read("000");
+  let pipeline = false;
+  const request = await http(t, {
+    store: { operator: true, v3: true, inventory: { windowed: true } },
+    claim(user, auto, scheduled, enabled) {
+      assert.equal(user, "user:operator");
+      pipeline = enabled;
+      return { token: "attempt", pipeline };
+    },
+    check(token, user) {
+      assert.equal(user, "user:operator");
+      assert.equal(token, "attempt");
+      return { pipeline, window, json: '{"legacy":true}' };
+    },
+  });
+  await request("claim?work_version=3");
+  assert.deepEqual(await (await request("attempt/source", "GET")).json(), {
+    legacy: true,
+  });
+  assert.ok(
+    (await (await request("claim?work_version=3&pipeline=1")).json()).pipeline,
+  );
+  const delta = await (await request("attempt/source?omit=000", "GET")).json();
+  assert.deepEqual(Object.keys(delta.tiles), ["001"]);
+  assert.deepEqual(delta.metadata, window.metadata);
+  assert.equal((await request("attempt/source?omit=111", "GET")).status, 400);
+  assert.equal(
+    (await request("attempt/source?omit=000&omit=001", "GET")).status,
+    400,
+  );
+  assert.equal(
+    Object.keys((await (await request("attempt/source", "GET")).json()).tiles)
+      .length,
+    2,
+  );
+});

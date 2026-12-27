@@ -8,6 +8,7 @@ import {
   flightBatch,
 } from "./FreshLevels.js";
 import {
+  window_source_json,
   WINDOW_WORK_VERSION,
   WINDOW_WORK_VERSION_V3,
 } from "@fracto/sdk/terrain/WindowWork.js";
@@ -95,7 +96,7 @@ function claim_route(production, automate, allowed, env) {
     )
       throw Object.assign(Error("incompatible_mesh_worker"), { status: 409 });
     if (req.query.wait_ms === undefined)
-      return production.claim(user, automate);
+      return production.claim(user, automate, false, req.query.pipeline === "1");
     const wait = req.query.wait_ms;
     if (
       typeof wait !== "string" ||
@@ -111,6 +112,7 @@ function claim_route(production, automate, allowed, env) {
       return await production.waitForClaim(user, automate, {
         signal: abort.signal,
         waitMs: Number(wait),
+        pipeline: req.query.pipeline === "1",
         // Re-evaluate live lab policy before assigning a waiting request.
         allowed: () =>
           mesh_principal(req, res.locals.enabledUser, allowed, env) === user,
@@ -226,10 +228,23 @@ export function work_routes(production, allowed, env = process.env) {
   router.post("/claim", claim_route(production, false, allowed, env));
   router.get("/:token/source", (req, res) => {
     try {
-      const { json } = production.check(
+      const lease = production.check(
         req.params.token,
         res.locals.meshPrincipal,
       );
+      let json = lease.json;
+      if (lease.pipeline) {
+        const omit = req.query.omit ?? "";
+        if (typeof omit !== "string" || omit.length > 875)
+          return res.sendStatus(400);
+        const codes = omit ? omit.split(",") : [];
+        if (
+          codes.length > 25 ||
+          codes.some((code) => !lease.window.tiles.has(code))
+        )
+          return res.sendStatus(400);
+        json = window_source_json(lease.window, new Set(codes));
+      }
       res.set("Cache-Control", "no-store").type("json").send(json);
     } catch (error) {
       res.status(error.status || 503).json({ error: "Source unavailable" });

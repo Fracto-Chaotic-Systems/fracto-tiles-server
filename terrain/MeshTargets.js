@@ -38,6 +38,69 @@ function* spatial_candidates(level, data, region, eligible) {
   }
 }
 
+// Merge split columns in one 25-column band at a time. Walk each square
+// in six-wide strips so two rows plus the four-tile halo fit in 64 slots.
+export function* spatial_blocks(level, data, region, eligible) {
+  const unit = 2 ** (level - 2);
+  const columns = data.columns.slice().sort((a, b) => a.left - b.left);
+  const band = (left) => Math.floor(((left + 2) * unit) / 25);
+  const row = (tile) => (2 - tile.bottom) * unit - 1;
+  for (let i = 0; i < columns.length;) {
+    const xBand = band(columns[i].left);
+    const cursors = [];
+    while (i < columns.length && band(columns[i].left) === xBand) {
+      const { left, tiles } = columns[i++];
+      if (
+        !tiles.length ||
+        left >= region.bounds.right ||
+        left + 1 / unit <= region.bounds.left
+      )
+        continue;
+      cursors.push({
+        left,
+        tiles: tiles.slice().sort((a, b) => b.bottom - a.bottom),
+        pos: 0,
+      });
+    }
+    for (;;) {
+      let top = Infinity;
+      for (const c of cursors)
+        if (c.pos < c.tiles.length) top = Math.min(top, row(c.tiles[c.pos]));
+      if (!Number.isFinite(top)) break;
+      const bottom = (Math.floor(top / 25) + 1) * 25;
+      const box = new Map();
+      for (const c of cursors) {
+        const start = c.pos;
+        while (c.pos < c.tiles.length && row(c.tiles[c.pos]) < bottom) c.pos++;
+        if (start === c.pos) continue;
+        const column = { left: c.left, tiles: c.tiles.slice(start, c.pos) };
+        for (const tile of transform_candidates(
+          level,
+          { columns: [column] },
+          region,
+          eligible,
+        )) {
+          if (tile) {
+            const x = ((tile.bounds.left + 2) * unit) % 25;
+            const y = ((2 - tile.bounds.top) * unit) % 25;
+            const strip = Math.floor(x / 6);
+            const rank =
+              strip * 625 +
+              (strip % 2 ? 24 - y : y) * 25 +
+              (y % 2 ? 24 - x : x);
+            box.set(tile.short_code, { tile, rank });
+          }
+          yield null;
+        }
+      }
+      if (box.size)
+        yield [...box.values()]
+          .sort((a, b) => a.rank - b.rank)
+          .map((e) => e.tile);
+    }
+  }
+}
+
 // Discovery runs on automation claims only. Never scan the index on startup.
 export default class MeshTargets {
   constructor(production, getLevel) {
@@ -228,11 +291,46 @@ export default class MeshTargets {
         const region = target.region ?? transform_region(level, whole);
         this.scanning = { id: target.id, level };
         const seen = new Set();
-        const gaps = this.p.store.operator ? this.p.failures?.gaps(level) : null;
+        const gaps = this.p.store.operator
+          ? this.p.failures?.gaps(level)
+          : null;
         let tiles = [],
           visited = 0;
-        for (const tile of spatial_candidates(level, data, region, (code) =>
-          !gaps?.has(code) && this.p.eligible(code),
+        if (this.p.store.operator && this.p.store.v3) {
+          let blocks = [];
+          const lanes = Math.min(8, (this.p.browserLimit ?? 1) + 1);
+          for (const box of spatial_blocks(
+            level,
+            data,
+            region,
+            (code) => !gaps?.has(code) && this.p.eligible(code),
+          )) {
+            if (box) {
+              blocks.push([tiles.length, tiles.length + box.length - 1]);
+              tiles.push(...box);
+            } else {
+              visited++;
+              yield null;
+            }
+            if (
+              blocks.length >= lanes ||
+              (tiles.length && !box && visited >= 2048)
+            ) {
+              yield { ...this.batch(target, region, level, tiles), blocks };
+              blocks = [];
+              tiles = [];
+              visited = 0;
+            }
+          }
+          if (tiles.length)
+            yield { ...this.batch(target, region, level, tiles), blocks };
+          continue;
+        }
+        for (const tile of spatial_candidates(
+          level,
+          data,
+          region,
+          (code) => !gaps?.has(code) && this.p.eligible(code),
         )) {
           if (tile && !seen.has(tile.short_code)) {
             tiles.push(tile);

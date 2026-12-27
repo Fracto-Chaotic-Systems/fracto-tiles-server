@@ -820,3 +820,233 @@ test("an all-gap batch stays out of discovery after restart without pausing the 
     }
   }
 });
+
+import { spatial_blocks } from "../terrain/MeshTargets.js";
+import { publish_group } from "../terrain/Publication.js";
+import { create_window_reader_v3 } from "@fracto/sdk/terrain/Window.js";
+import {
+  cached_sources,
+  window_source_json,
+} from "@fracto/sdk/terrain/WindowWork.js";
+
+function gridCode(x, y) {
+  let code = "";
+  for (let i = 8; i >= 0; i--) code += ((x >> i) & 1) + 2 * ((y >> i) & 1);
+  return code;
+}
+function splitColumns(codes) {
+  return {
+    columns: codes.map((short_code) => {
+      const { left, bottom } = tone_layout_v3(short_code).bounds;
+      return { left, tiles: [{ short_code, bottom }] };
+    }),
+  };
+}
+
+test("25x25 blocks snake through six-wide strips and skip sparse gaps and duplicates", () => {
+  const codes = Array.from({ length: 625 }, (_, i) =>
+    gridCode(i % 25, Math.floor(i / 25)),
+  );
+  const data = splitColumns([
+    ...codes.reverse(),
+    gridCode(0, 0),
+    gridCode(25, 12),
+    gridCode(10, 25),
+  ]);
+  const blocks = [
+    ...spatial_blocks(
+      9,
+      data,
+      { bounds: { left: -2, right: 2, bottom: 0, top: 2 } },
+      (code) => code !== gridCode(25, 12),
+    ),
+  ].filter(Boolean);
+  assert.deepEqual(
+    blocks.map((b) => b.length),
+    [625, 1],
+  );
+  const actual = blocks[0].map((t) => t.short_code);
+  assert.deepEqual(new Set(actual), new Set(codes));
+  assert.deepEqual(
+    actual.slice(0, 12),
+    [0, 1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 0].map((x, i) =>
+      gridCode(x, Number(i >= 6)),
+    ),
+  );
+  assert.equal(actual[150], gridCode(6, 24));
+  assert.equal(blocks[1][0].short_code, gridCode(10, 25));
+});
+
+test("worker verifies five new inputs on a step, preserves mesh bytes and rejects missing or stale samples", async () => {
+  const cache = new Map();
+  const tile = Array.from({ length: 256 }, () => Array(256).fill([0, 5]));
+  const read = create_window_reader_v3({
+    source_generation: "test",
+    has: () => true,
+    retain_json: true,
+    read_tile: () => tile,
+  });
+  const first = await read(gridCode(10, 10)),
+    next = await read(gridCode(11, 10));
+  await build_browser_mesh(
+    JSON.parse(window_source_json(first)),
+    first.metadata,
+    { workCache: cache },
+  );
+  assert.equal(cache.size, 25);
+  for (let i = 0; i < 50; i++) cache.set("unused" + i, {});
+
+  const m = next.metadata;
+  const matches = cached_sources(m, cache);
+  assert.equal(matches.size, 20);
+  assert.equal(
+    cached_sources({ ...m, source_generation: "other" }, cache).size,
+    0,
+  );
+  assert.equal(cached_sources({ ...m, namespace: "other" }, cache).size, 0);
+  const partial = JSON.parse(window_source_json(next, matches));
+  assert.equal(Object.keys(partial.tiles).length, 5);
+  assert.ok(!partial.tiles[m.short_code]);
+  await assert.rejects(
+    build_browser_mesh(partial, m, { workCache: new Map() }),
+  );
+  const stale = new Map(cache);
+  stale.set(m.short_code, {
+    ...cache.get(m.short_code),
+    source_sha256: "a".repeat(64),
+  });
+  await assert.rejects(build_browser_mesh(partial, m, { workCache: stale }));
+  const delta = await build_browser_mesh(partial, m, {
+    workCache: cache,
+    preview: true,
+  });
+  assert.equal(cache.size, 64);
+  assert.ok(cache.has(m.short_code));
+  const full = await build_browser_mesh(
+    JSON.parse(window_source_json(next)),
+    m,
+  );
+  assert.deepEqual(delta.compressed, full.compressed);
+  assert.ok(delta.geometry.tones.length);
+  Object.values(partial.tiles)[0][0][0] = [0, 9];
+  await assert.rejects(
+    build_browser_mesh(partial, m, { workCache: cache }),
+    /mismatch/,
+  );
+});
+
+test("operator pipeline sticks to a block, shares abandoned work and groups real SQLite publications", async (t) => {
+  const {
+    owner,
+    replica: { p, s, policy },
+    membership_revision,
+  } = await paired(t);
+  try {
+    const run = s.fresh.run;
+    await operatorPage(p, { run, level: 0 });
+    s.flight.getLevel = () =>
+      splitColumns([0, 1, 2, 25, 26].map((x) => gridCode(x, 0)));
+    await operatorPage(p, { run, level: 9, local: true });
+    policy.apply({
+      action: "operator-save",
+      request_id: "fast-nine",
+      levels: [9],
+      expected_revision: policy.state.revision,
+      membership_revision,
+    });
+    p.localDelay = 60000;
+    const claim = (user) => p.claim(user, true, false, true);
+    const a = await claim("a");
+    clearInterval(p.timer);
+    const b = await claim("b");
+    assert.ok(a.pipeline);
+    assert.equal(a.metadata.short_code, gridCode(0, 0));
+    assert.equal(b.metadata.short_code, gridCode(25, 0));
+    assert.equal(await claim("a"), null);
+    p.release(b.token, "b");
+    const c = await claim("c");
+    assert.equal(c.metadata.short_code, b.metadata.short_code);
+    const build = async (task, user) =>
+      Buffer.from(
+        (
+          await build_browser_mesh(
+            JSON.parse(window_source_json(p.check(task.token, user).window)),
+            task.metadata,
+          )
+        ).compressed,
+      );
+    const [one, two] = await Promise.all([build(a, "a"), build(c, "c")]);
+    const batches = [];
+    const append = s.journal.append_many.bind(s.journal);
+    s.journal.append_many = (events) => {
+      batches.push(events.length);
+      return append(events);
+    };
+    let unlock;
+    const gate = new Promise((resolve) => {
+      unlock = resolve;
+    });
+    s.enqueue(() => gate);
+    const results = Promise.all([
+      p.submit(a.token, "a", one),
+      p.submit(c.token, "c", two),
+    ]);
+    try {
+      const next = await claim("a");
+      assert.equal(next.metadata.short_code, gridCode(1, 0));
+      assert.equal(await claim("a"), null);
+      const other = await claim("d");
+      assert.equal(other.metadata.short_code, gridCode(2, 0));
+      for (let i = 0; i < 500 && p.publications?.actions.length !== 2; i++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    } finally {
+      unlock();
+    }
+    assert.equal((await results).length, 2);
+    assert.deepEqual(batches, [2, 4]);
+    assert.equal(s.inventory.summary().ready, 2);
+    assert.equal(s.journal.pending.size, 0);
+    assert.equal(p.active.created, 2);
+  } finally {
+    await owner.s.close();
+    await s.close();
+  }
+});
+
+test("a writer failing before intent or rename cannot strand another publication", async () => {
+  const batches = [];
+  const results = await publish_group(
+    { append_many: async (events) => batches.push(events) },
+    [
+      async () => {
+        throw Error("preflight");
+      },
+      async (write) => {
+        await write([1]);
+        throw Error("rename");
+      },
+      async (write) => {
+        await write([2]);
+        await write([3, 4]);
+        return "done";
+      },
+    ],
+  );
+  assert.deepEqual(batches, [
+    [1, 2],
+    [3, 4],
+  ]);
+  assert.deepEqual(
+    results.map((r) => r.status),
+    ["rejected", "rejected", "fulfilled"],
+  );
+  const failed = await publish_group(
+    {
+      append_many: async () => {
+        throw Error("disk");
+      },
+    },
+    [1, 2].map((i) => async (write) => write([i])),
+  );
+  assert.ok(failed.every((r) => r.reason.message === "disk"));
+});

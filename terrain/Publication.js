@@ -10,6 +10,40 @@ export const reject = (message, status = 409) => {
   throw Object.assign(Error(message), { status });
 };
 
+// One inventory owner, distinct leased codes. Each writer waits for durable
+// intent before rename and durable observation before receipt. A failed file
+// leaves the barrier so the remaining writers can always finish.
+export async function publish_group(journal, actions) {
+  let active = actions.length,
+    waiting = [];
+  function flush() {
+    if (!active || waiting.length !== active) return;
+    const batch = waiting;
+    waiting = [];
+    Promise.resolve()
+      .then(() => journal.append_many(batch.flatMap((b) => b.events)))
+      .then(
+        () => batch.forEach((b) => b.resolve()),
+        (error) => batch.forEach((b) => b.reject(error)),
+      );
+  }
+  const append = (events) =>
+    new Promise((resolve, reject) => {
+      waiting.push({ events, resolve, reject });
+      flush();
+    });
+  return Promise.allSettled(
+    actions.map(async (action) => {
+      try {
+        return await action(append);
+      } finally {
+        active--;
+        flush();
+      }
+    }),
+  );
+}
+
 // Called only under the single inventory owner's queue.
 export async function publish(
   sync,
@@ -21,6 +55,7 @@ export async function publish(
   window_record,
   beforeRename,
   metrics,
+  append,
 ) {
   const { store } = sync,
     name = await sync.filename(code, true);
@@ -48,13 +83,19 @@ export async function publish(
   }
   guard();
   const sha = digest(bytes);
-  await store.journal.append(
+  const write =
+    append ??
+    ((events) =>
+      events.length === 1
+        ? store.journal.append(events[0])
+        : store.journal.append_many(events));
+  await write([
     store.intent(
       code,
       window_record && { ...window_record, sha256: sha },
       validated && !store.replicaCode && !store.sync_owner,
     ),
-  );
+  ]);
   // A repair can be paused or lose ownership while its temporary file is
   // being flushed. Check the destination again before replacing it.
   const finalGuard = store.inventory.windowed
@@ -102,7 +143,7 @@ export async function publish(
     ) {
       const commit = performance.now();
       await trace_activity("mesh.commit", () =>
-        store.journal.append_many([
+        write([
           event,
           {
             type: "validated",
@@ -124,7 +165,7 @@ export async function publish(
         event.record.sha256 !== sha
       )
         event.record.status = "invalid";
-      await store.journal.append(event);
+      await write([event]);
     }
   }
   if (store.inventory.get(code)?.sha256 !== sha) reject("readback failed");
