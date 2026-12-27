@@ -515,7 +515,12 @@ test("a former receiver builds locally before the peer admits the level, then sh
   const run = s.fresh.run;
   await operatorPage(p, { run, level: 0 });
   s.flight.receiving = { level: 9, last: Date.now() };
-  await operatorPage(p, { run, level: 9, local: true });
+  const original = p.sync.read_tile;
+  p.sync.read_tile = () => assert.fail("assignment read a numerical source");
+  assert.deepEqual(await operatorPage(p, { run, level: 9, local: true }),
+    { indexed: true, scanned: 1, count: 1 });
+  assert.equal(s.window_index.digest("000000000"), undefined);
+  p.sync.read_tile = original;
   assert.equal(s.flight.receiving, null);
   const {
     operation: { operation },
@@ -540,7 +545,11 @@ test("a former receiver builds locally before the peer admits the level, then sh
   assert.equal(rep.queue.settings.status(peer).stats.pending, 1);
   await operatorPage(owner.p, { run, level: 0 });
   const page = await operatorPage(p, { run, level: 9, publish: true });
+  assert.equal(page.rows, undefined);
+  assert.equal(page.indexed, true);
+  await assert.rejects(operatorPage(owner.p, { run, level:9, ...page, count:2, receive:true }));
   await operatorPage(owner.p, { run, level: 9, ...page, receive: true });
+  assert.equal(owner.s.window_index.digest("000000000"), undefined);
   owner.policy.apply({ action: "reserve", operation });
   owner.policy.apply({ action: "decision", operation, phase: "committed" });
   const batch = { ...rep.claim({ peer }), peer };
@@ -558,6 +567,11 @@ test("a former receiver builds locally before the peer admits the level, then sh
   const reopened = await open(active, "peer");
   try {
     assert.deepEqual(reopened.levelPolicy.state.levels, [9]);
+    const code = "000000000";
+    const digest = reopened.window_index.digest(code);
+    assert.equal(digest, task.metadata.source_sha256);
+    assert.equal(reopened.window_index.observe(code, "f".repeat(64)), digest);
+    assert.ok(reopened.window_index.matches(code, task.metadata));
     assert.equal(reopened.inventory.summary().ready, 1);
   } finally {
     await reopened.close();
@@ -643,6 +657,166 @@ test("operator assigns sparse levels to either host, builds in browser, replicat
       assert.equal(reopened.inventory.summary().ready, 2);
     } finally {
       await reopened.close();
+    }
+  }
+});
+
+test("operator assignment and default counting visit no tile records at 20 million tiles", async t => {
+  const {owner, replica} = await paired(t);
+  const {p, s} = replica;
+  const run = s.fresh.run;
+  await operatorPage(p, {run, level:0});
+  const tiles = new Proxy(new Array(10000), {
+    get(target,key) {
+      assert.equal(key, "length");
+      return target.length;
+    },
+  });
+  const columns = Array.from({length:2000}, (_,i) => ({left:-2+i*2**-14, tiles}));
+  s.flight.getLevel = () => ({columns});
+  const page = await operatorPage(p,{run,level:16,local:true});
+  assert.deepEqual(page,{indexed:true,count:20000000,scanned:20000000});
+  assert.equal((await operatorPage(p,{run,level:16,local:true})).count,page.count);
+  const {default: MeshTargets} = await import("../terrain/MeshTargets.js");
+  const queue = Object.create(MeshTargets.prototype);
+  queue.p = {store:{operator:true, indexedLevels:s.indexedLevels, fresh:s.fresh,
+    levelPolicy:{permits:n => n===16},
+    inventory:{summary:()=>({levels:[{level:16,ready:3000}]})}}};
+  queue.config = p.targets.config;
+  assert.ok(queue.count().next().done);
+  assert.equal(queue.run.total,19997000);
+  assert.equal(queue.levels.get(16).columns.length,2000);
+  for (const host of [replica,owner]) {
+    clearInterval(host.p.timer);
+    await host.s.close();
+  }
+});
+
+test("indexed coverage groups split columns and only materializes the requested strip", async () => {
+  const {indexedLevel} = await import("../terrain/IndexedLevels.js");
+  const cold = new Proxy([{}],{get(a,k) {assert.equal(k,"length");return a.length;}});
+  const data = indexedLevel({columns:[
+    {left:-2,tiles:[{short_code:"000"}]},
+    {left:-2,tiles:[{short_code:"002"}]},
+    {left:-1.5,tiles:cold},
+  ]},3);
+  assert.equal(data.has("000"),true);
+  assert.equal(data.has("002"),true);
+  assert.equal(data.has("020"),false);
+});
+
+import { tone_layout_v3 } from "@fracto/sdk/terrain/Window.js";
+for (const diagnostic of ["source_missing","source_malformed"]) {
+  test("operator logs " + diagnostic + " once per client incident and heals all affected windows", async t => {
+    const {owner,replica,tile,membership_revision} = await paired(t);
+    const {p,s,policy} = replica;
+    const run = s.fresh.run;
+    const a = "000000000", bad = "000000001", good = "111111111";
+    try {
+      await operatorPage(p,{run,level:0});
+      s.flight.getLevel = () => ({columns:[a,bad,good].map(short_code => {
+        const {left,bottom} = tone_layout_v3(short_code).bounds;
+        return {left,tiles:[{short_code,bottom}]};
+      })});
+      await operatorPage(p,{run,level:9,local:true});
+      policy.apply({action:"operator-save", request_id:"gaps-nine", levels:[9],
+        expected_revision:policy.state.revision, membership_revision});
+      let fixed = false;
+      p.sync.read_tile = async c => c === bad && !fixed
+        ? diagnostic === "source_missing" ? null : [[1]] : tile;
+      p.localDelay = 60000;
+      const notice = await p.waitForClaim("tab-a",true,{waitMs:3000});
+      clearInterval(p.timer);
+      assert.deepEqual(notice,{source_failure:{code:a,source_code:bad,diagnostic}});
+      const first = p.failures.list().rows[0];
+      assert.equal(first.source_code,bad);
+      assert.equal(first.client,"tab-a");
+      assert.equal(first.reason,"source_gap");
+      assert.equal(first.diagnostic,diagnostic);
+      assert.equal(p.leases.size,0);
+      assert.equal(await p.claim("tab-b",true),null);
+      assert.equal(p.failures.list().total,2);
+      const work = await p.claim("tab-b",true);
+      assert.equal(work.metadata.short_code,good);
+      async function publish(task) {
+        const source = JSON.parse(p.check(task.token,"tab-b").json);
+        const built = await build_browser_mesh(source,task.metadata,{preview:true});
+        await p.submit(task.token,"tab-b",Buffer.from(built.compressed));
+      }
+      await publish(work);
+      await p.tick();
+      assert.equal(p.targets.config.paused,false);
+      assert.equal(p.active,null);
+      p.targets.reset();
+      assert.equal(await p.claim("tab-b",true),null);
+      assert.equal(p.targets.run.total,0);
+      assert.equal(p.failures.list().retryableCount,2);
+      const {default: Registry} = await import("../terrain/MeshFailures.js");
+      p.failures = new Registry(p);
+      assert.equal(p.failures.list().total,2);
+      assert.equal(p.targets.view().source_gaps[0].total,2);
+      fixed = true;
+      assert.equal(p.failures.change({action:"retry-source",code:a,job:first.job}).count,2);
+      clearInterval(p.timer);
+      for (let n=0;n<2;n++) await publish(await p.claim("tab-b",true));
+      await p.tick();
+      assert.equal(p.failures.list().total,0);
+      assert.equal(p.failures.list({status:"resolved"}).total,2);
+      assert.equal(p.targets.view().source_gaps.length,0);
+      assert.equal(s.inventory.summary().ready,3);
+    } finally {
+      for (const host of [owner,replica]) {
+        clearInterval(host.p.timer);
+        await host.s.close();
+      }
+    }
+  });
+}
+
+test("an all-gap batch stays out of discovery after restart without pausing the queue", async t => {
+  const {owner,replica,open,active,tile,membership_revision} = await paired(t);
+  const {p,s,policy} = replica;
+  const run = s.fresh.run;
+  let reopened, next;
+  try {
+    await operatorPage(p,{run,level:0});
+    await operatorPage(p,{run,level:9,local:true});
+    policy.apply({action:"operator-save", request_id:"only-gap", levels:[9],
+      expected_revision:policy.state.revision, membership_revision});
+    p.sync.read_tile = () => { throw Object.assign(new Error("bad gzip"),{kind:"invalid_gzip"}); };
+    const response = await p.claim("browser",true);
+    clearInterval(p.timer);
+    assert.equal(response.source_failure.diagnostic,"source_malformed");
+    await p.tick();
+    assert.equal(p.active,null);
+    assert.equal(p.targets.config.paused,false);
+    await s.close();
+    reopened = await open(active,"peer");
+    reopened.levelPolicy.apply({action:"configure",members:reopened.freshMembers,
+      group_id:"flight-"+reopened.fresh.release,membership_revision,peer_revision:"p"});
+    reopened.levelPolicy.apply({action:"activate"});
+    const sync = new MeshFileSync({inventory_store:reopened,read_tile:()=>tile});
+    next = new Production(sync,{getLevel:reopened.flight.getLevel,localDelay:60000});
+    const [row] = next.failures.list().rows;
+    assert.equal(row.source_code,"000000000");
+    assert.equal(row.client,"browser");
+    assert.equal(await next.claim("other",true),null);
+    assert.equal(next.targets.config.paused,false);
+    assert.equal(next.failures.change({action:"retry-all"}).count,1);
+    clearInterval(next.timer);
+    const task = await next.claim("other",true);
+    assert.equal(task.metadata.short_code,row.code);
+    const built = await build_browser_mesh(JSON.parse(next.check(task.token,"other").json),task.metadata);
+    await next.submit(task.token,"other",Buffer.from(built.compressed));
+    await next.tick();
+    assert.equal(next.failures.list().total,0);
+    assert.equal(reopened.inventory.summary().ready,1);
+  } finally {
+    clearInterval(next?.timer);
+    if (reopened) await reopened.close();
+    for (const host of [owner,replica]) {
+      clearInterval(host.p.timer);
+      if (host.s.journal.db.isOpen) await host.s.close();
     }
   }
 });

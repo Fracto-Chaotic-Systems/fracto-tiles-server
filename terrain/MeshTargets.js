@@ -49,6 +49,7 @@ export default class MeshTargets {
   view() {
     return {
       ...this.config,
+      ...(this.p.store.operator && this.p.failures && {source_gaps:this.p.failures.summary()}),
       counting: Boolean(this.counter),
       run: this.run ? { ...this.run } : null,
       scanning: this.scanning ?? null,
@@ -132,12 +133,27 @@ export default class MeshTargets {
   *count() {
     const levels = new Map();
     const run = { total: 0, processed: 0, levels: [], finished: false };
+    const store = this.p.store;
+    const summary = store.operator && store.inventory.summary?.();
     for (let level = 2; level <= 34; level++) {
       const targets = this.config.targets.filter(
         (t) => t.first <= level && level <= t.last,
       );
       const policy = this.p.store.levelPolicy;
       if (!targets.length || (policy && !policy.permits(level))) continue;
+      const gaps = store.operator ? this.p.failures?.gaps(level) : null;
+      // The default operator queue covers the entire level. Ready counts
+      // come from SQLite aggregates. Recheck eligibility at dispatch.
+      if (summary && targets.some(t => !t.region) && store.fresh?.counts[level]) {
+        const row = summary.levels.find(row => row.level === level);
+        const pending = store.fresh.counts[level] - (row?.ready ?? 0) - (gaps?.size ?? 0);
+        if (pending > 0) {
+          levels.set(level, operatorColumns(store, level));
+          run.total += pending;
+          run.levels.push(level);
+        }
+        continue;
+      }
       const data = this.p.store.operator
         ? operatorColumns(this.p.store, level)
         : this.getLevel(level);
@@ -155,7 +171,7 @@ export default class MeshTargets {
             { columns: [column] },
             region,
             (code) => {
-              if (!seen?.has(code) && this.p.eligible(code)) {
+              if (!seen?.has(code) && !gaps?.has(code) && this.p.eligible(code)) {
                 seen?.add(code);
                 run.total++;
               }
@@ -212,10 +228,11 @@ export default class MeshTargets {
         const region = target.region ?? transform_region(level, whole);
         this.scanning = { id: target.id, level };
         const seen = new Set();
+        const gaps = this.p.store.operator ? this.p.failures?.gaps(level) : null;
         let tiles = [],
           visited = 0;
         for (const tile of spatial_candidates(level, data, region, (code) =>
-          this.p.eligible(code),
+          !gaps?.has(code) && this.p.eligible(code),
         )) {
           if (tile && !seen.has(tile.short_code)) {
             tiles.push(tile);

@@ -14,6 +14,11 @@ export default class MeshFailures {
       PRIMARY KEY(ns,code));
       CREATE INDEX IF NOT EXISTS mesh_failure_list ON mesh_failures(ns,status,last_at DESC,code);
       CREATE INDEX IF NOT EXISTS mesh_failure_queue ON mesh_failures(ns,status,level,code);
+      CREATE TABLE IF NOT EXISTS mesh_source_incidents(
+        ns TEXT, code TEXT, job TEXT, source TEXT, client TEXT, diagnostic TEXT, at INTEGER,
+        PRIMARY KEY(ns,code,job));
+      CREATE INDEX IF NOT EXISTS mesh_source_lookup ON mesh_source_incidents(ns,source);
+      CREATE INDEX IF NOT EXISTS mesh_gap_lookup ON mesh_failures(ns,reason,level,status);
       CREATE TABLE IF NOT EXISTS mesh_failure_import(ns TEXT PRIMARY KEY);`);
     // An interrupted retry batch resumes through Production. Unstarted
     // requests are left open for explicit review after a restart.
@@ -51,7 +56,34 @@ export default class MeshFailures {
       this.ns,
     );
   }
-  record(job, row, state, diagnostic, at = this.p.now()) {
+  // Dismissal hides a gap. Only explicit retries revisit it.
+  gaps(level) {
+    const codes = new Set(this.db.prepare(
+      "SELECT code FROM mesh_failures WHERE ns=? AND reason='source_gap' AND level=? AND status!='resolved'"
+    ).all(this.ns, level).map(row => row.code));
+    for (const code of codes) {
+      // Replication may already have filled a hole between discovery passes.
+      if (!this.p.store.inventory.has_ready(code)) continue;
+      this.p.run("UPDATE mesh_failures SET status='resolved',closed_at=? WHERE ns=? AND code=?",
+        this.p.now(), this.ns, code);
+      codes.delete(code);
+    }
+    return codes;
+  }
+  summary() {
+    return this.db.prepare(
+      "SELECT level,count(*) AS total FROM mesh_failures " +
+      "WHERE ns=? AND reason='source_gap' AND status!='resolved' GROUP BY level ORDER BY level"
+    ).all(this.ns);
+  }
+  knownSource(source, retryJob = null) {
+    return !!this.db.prepare(
+      "SELECT 1 FROM mesh_source_incidents i JOIN mesh_failures f USING(ns,code,job) " +
+      "WHERE i.ns=? AND i.source=? AND f.reason='source_gap' AND f.status!='resolved' " +
+      "AND (? IS NULL OR i.job=?) LIMIT 1"
+    ).get(this.ns, source, retryJob, retryJob);
+  }
+  record(job, row, state, diagnostic, at = this.p.now(), incident) {
     if (
       state === "created" ||
       state === "reused" ||
@@ -66,6 +98,9 @@ export default class MeshFailures {
       );
       return;
     }
+    if (incident)
+      this.p.run("INSERT INTO mesh_source_incidents VALUES(?,?,?,?,?,?,?)",
+        this.ns, row.code, job.id, incident.source_code, incident.client, diagnostic, at);
     this.p.run(
       `INSERT INTO mesh_failures VALUES(?,?,?,?,?,?,?,?,?,?,'open',NULL)
       ON CONFLICT(ns,code) DO UPDATE SET tile=excluded.tile,job=excluded.job,
@@ -77,6 +112,7 @@ export default class MeshFailures {
       job.level,
       row.tile,
       job.id,
+      incident ? "source_gap" :
       this.p.repairs && (state === "held" || job.plan?.repair)
         ? "repair_held"
         : state === "held"
@@ -113,7 +149,11 @@ export default class MeshFailures {
       FROM mesh_failures WHERE ns=? AND ${where} ORDER BY last_at DESC,code LIMIT 25 OFFSET ?`,
       )
       .all(...args, index * 25);
+    const incident = this.db.prepare(
+      "SELECT source AS source_code,client FROM mesh_source_incidents WHERE ns=? AND code=? AND job=?"
+    );
     for (const r of rows) {
+      if (r.reason === "source_gap") Object.assign(r, incident.get(this.ns, r.code, r.job));
       r.assigned = this.p.store.levelPolicy?.permits(r.level) ?? true;
       r.ready = this.p.store.inventory.get(r.code)?.status === "ready";
       r.retryable = r.assigned && (r.ready || this.p.eligible(r.code));
@@ -135,7 +175,7 @@ export default class MeshFailures {
     const levels = this.p.store.levelPolicy?.levels;
     return {
       filter:
-        "ns=? AND status='open' AND reason='attempts_exhausted' AND (? IS NULL OR level IN (SELECT value FROM json_each(?)))",
+        "ns=? AND status='open' AND reason IN ('attempts_exhausted','source_gap') AND (? IS NULL OR level IN (SELECT value FROM json_each(?)))",
       args: [this.ns, levels == null ? null : 1, JSON.stringify(levels ?? [])],
     };
   }
@@ -157,7 +197,7 @@ export default class MeshFailures {
       return { count };
     }
     if (
-      !["dismiss", "retry", "reopen"].includes(action) ||
+      !["dismiss", "retry", "retry-source", "reopen"].includes(action) ||
       typeof code !== "string" ||
       typeof job !== "string"
     )
@@ -170,6 +210,16 @@ export default class MeshFailures {
     if (!row || row.status !== (action === "reopen" ? "dismissed" : "open"))
       reject("Failure changed");
     p.store.levelPolicy?.require(row.level);
+    if (action === "retry-source") {
+      const result = p.run(
+        "UPDATE mesh_failures SET status='queued' WHERE ns=? AND level=? AND status='open' " +
+        "AND reason='source_gap' AND (code,job) IN (SELECT code,job FROM mesh_source_incidents " +
+        "WHERE ns=? AND source=(SELECT source FROM mesh_source_incidents WHERE ns=? AND code=? AND job=?))",
+        this.ns, row.level, this.ns, this.ns, code, job);
+      if (!result.changes) reject("Failure changed");
+      this.dispatch();
+      return {count:result.changes};
+    }
     if (
       action === "retry" &&
       p.store.inventory.get(code)?.status !== "ready" &&

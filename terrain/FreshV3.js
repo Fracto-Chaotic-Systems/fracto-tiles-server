@@ -1,3 +1,4 @@
+import { installIndexedLevels } from "./IndexedLevels.js";
 import { replayOperator } from "./OperatorLevels.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -248,6 +249,7 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
   if (request.existing) requireState(exists, "missing-v3-sibling");
   if (init) await capacityV3(root, inputs.index.size);
   else requireState(exists, "v3-not-initialized");
+  const indexed = new Map();
   let members,
     owner,
     server,
@@ -280,9 +282,19 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
           server !== meta.get("flight-owner"),
         );
       const operator = active && meta.get("operator-v3") === true;
-      if (operator) admitted = replayOperator(admitted, db, seed);
+      if (operator) admitted = replayOperator(admitted, db, seed, indexed, getLevel);
       const last = admitted.last;
-      await checkFiles(root, seed, ns, active, last);
+      // Check existing files against observed pins without enumerating
+      // unworked numerical tiles or loading all their digests into memory.
+      const pins = new SqliteCollection(db, "operator-pins");
+      const observed = {
+        *keys() {
+          yield* seed.keys();
+          for (const [code] of pins) yield code;
+        },
+        has: code => seed.has(code) || (indexed.has(code.length) && pins.has(code)),
+      };
+      await checkFiles(root, observed, ns, active, last);
       const queue = new SqliteCollection(db, "mesh-targets").get(ns);
       requireState(
         meta.get("schema") === 2 &&
@@ -323,9 +335,9 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
                 .get(ns, last) &&
               db
                 .prepare("SELECT code,level FROM meshes")
-                .all()
+                .iterate()
                 .every(
-                  (row) => seed.has(row.code) && row.level === row.code.length,
+                  (row) => observed.has(row.code) && row.level === row.code.length,
                 )
             : local.levels.length === 0 &&
               !local.operation_id &&
@@ -372,6 +384,7 @@ export async function freshV3(request, source, getLevel, legacy, read_tile) {
   if (request.inspectOnly) return null;
   if (!exists) await fs.mkdir(root);
   const store = new MeshInventoryStore(options);
+  if (indexed.size) installIndexedLevels(store, indexed);
   try {
     await store.initialize();
     store.fresh = admitted;

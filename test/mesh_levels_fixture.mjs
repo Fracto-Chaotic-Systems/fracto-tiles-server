@@ -61,7 +61,7 @@ if (process.argv.includes("--serve-fixture")) {
         fresh: { run, last: 7, counts: { 3: 20, 4: 64, 5: 206, 6: 602, 7: 1913 } },
         flight: {
           getLevel: (n) => ({
-            columns: [{ tiles: [{ short_code: "0".repeat(n) }] }],
+            columns: [{ left: -2, tiles: [{ short_code: "0".repeat(n), bottom: 2 - 2 ** (2 - n) }] }],
           }),
         },
         window_index: source_snapshot("fixture", [["010", "a".repeat(64)]]),

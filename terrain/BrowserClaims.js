@@ -106,7 +106,7 @@ export class BrowserClaims {
         .then(async (task) => {
           if (!entry.active) {
             if (task?.token) await entry.abandon(task);
-          } else if (task?.token) entry.finish(task);
+          } else if (task?.token || task?.source_failure) entry.finish(task);
           else {
             entry.state = "waiting";
             entry.retryAt = Date.now() + 1000; // Let other request types try without hot polling.

@@ -143,6 +143,15 @@ export function create_mesh_job_queue({
           throw Error("Invalid window worker request");
         await inventory_store.enqueue(async () => {
           guard();
+          const index = inventory_store.window_index;
+          if (!request.reuse && index?.indexed?.(code)) {
+            // Only the local compute worker returns these numerical hashes.
+            const {source_sha256, slots} = request.metadata;
+            index.observe(code, source_sha256);
+            for (const slot of slots) {
+              if (slot) index.observe(slot.short_code, slot.source_sha256);
+            }
+          }
           inventory_store.assert_window(code, request);
           if (request.reuse) {
             const record = inventory_store.inventory.get(code);

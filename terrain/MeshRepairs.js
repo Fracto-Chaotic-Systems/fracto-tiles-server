@@ -101,12 +101,15 @@ export default class MeshRepairs {
     for (let level = 2; level <= 34; level++) {
       if (p.store.levelPolicy && !p.store.levelPolicy.permits(level)) continue;
       const tiles = [];
-      for (const { code } of this.due.all(p.ns, level, p.now())) {
+      const due = this.due.all(p.ns, level, p.now());
+      if (!due.length) continue;
+      const gaps = p.store.operator ? p.failures.gaps(level) : null;
+      for (const { code } of due) {
         if (p.store.window_index.has(code) !== true) {
           this.defer(code, "centre_missing");
           continue;
         }
-        if (!this.eligible(code)) continue;
+        if (!this.eligible(code) || gaps?.has(code)) continue;
         const { bounds, sha256 } = p.store.inventory.get(code);
         tiles.push({
           short_code: code,

@@ -286,10 +286,12 @@ export class Production {
     );
     this.leases.clear();
     const j = this.active;
-    if (j.target_id && ["failed", "cancelled"].includes(status))
+    const gapsOnly = status === "failed" && j.processed === j.total &&
+      j.source_gaps > 0 && j.failed === j.source_gaps && !j.held;
+    if (j.target_id && !gapsOnly && ["failed", "cancelled"].includes(status))
       this.targets.reset();
     if (
-      ((j.target_id &&
+      ((j.target_id && !gapsOnly &&
         ["failed", "cancelled"].includes(status) &&
         !(status === "failed" && j.deferred === j.total)) ||
         (j.plan.repair &&
@@ -409,7 +411,7 @@ export class Production {
       );
       if (
         state === "failed" &&
-        this.repairs?.defer(l.row.code, result.diagnostic || "build_failed")
+        !result.source_code && this.repairs?.defer(l.row.code, result.diagnostic || "build_failed")
       )
         j.deferred = (j.deferred || 0) + 1;
       this.failures.record(
@@ -417,7 +419,10 @@ export class Production {
         { ...l.row, attempts: l.row.attempts + 1 },
         state,
         result.diagnostic,
+        this.now(),
+        result.source_code && {source_code:result.source_code, client:l.user},
       );
+      if (result.source_code) j.source_gaps = (j.source_gaps || 0) + 1;
       j.processed++;
       j[state]++;
       if (state === "created") j.bytes = (j.bytes || 0) + result.bytes;
@@ -537,7 +542,7 @@ export class Production {
         shared: this.store.v3,
         retain_json: !this.store.v3 || this.store.operator,
         expected_digest: this.store.v3
-          ? (code) => index.digest(code)
+          ? index.observe ?? ((code) => index.digest(code))
           : undefined,
         on_cache: (event, code) =>
           this.metrics.stream(code.length, "source").count(event),
@@ -727,6 +732,16 @@ export class Production {
       if (["MESH_CAPACITY", "ENOSPC"].includes(e.code)) {
         this.capacityStop();
         throw e;
+      }
+      if (this.store.operator && this.store.v3 && e.sourceFailure && this.leases.get(token) === l) {
+        const {source_code, diagnostic} = e.sourceFailure;
+        const notify = user !== "local" &&
+          !this.failures.knownSource(source_code, j.plan.failure_retry ? j.id : null);
+        // Commit the incident and job outcome before notifying the claiming browser.
+        this.complete(l, "failed", {source_code, diagnostic});
+        return notify
+          ? {source_failure:{code, source_code, diagnostic}}
+          : null;
       }
       if (this.leases.get(token) === l)
         this.retry(

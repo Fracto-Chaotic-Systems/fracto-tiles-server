@@ -131,9 +131,12 @@ export class MeshReplication {
   }
   async inspect(record, probe = false) {
     const code = record.short_code;
-    this.store.assert_window(code, record);
     if (this.busy(code)) return "retry";
     const current = this.store.inventory.get(code);
+    // Offers carry no numerical data. Verify the window on receipt.
+    if (!current && this.store.window_index?.indexed?.(code) &&
+        this.store.window_index.has(code)) return "missing";
+    this.store.assert_window(code, record);
     if (
       !current ||
       (this.store.v3 &&

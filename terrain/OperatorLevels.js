@@ -8,6 +8,8 @@ import { terrain_samples } from "@fracto/sdk/terrain/Geometry.js";
 import { tone_layout_v3 } from "@fracto/sdk/terrain/Window.js";
 import { levelCodes } from "./FreshLevels.js";
 
+import { indexedLevel, installIndexedLevels } from "./IndexedLevels.js";
+
 const pageSize = 128;
 const hash = (entries) =>
   createHash("sha256").update(JSON.stringify(entries)).digest("hex");
@@ -35,7 +37,7 @@ function extend(fresh, level, count) {
     counts: { ...fresh.counts, [level]: count },
   };
 }
-export function replayOperator(fresh, db, seed) {
+export function replayOperator(fresh, db, seed, indexed, getLevel) {
   const entries = new SqliteCollection(db, "operator-sources");
   const levels = new Map();
   for (const row of entries) {
@@ -55,13 +57,24 @@ export function replayOperator(fresh, db, seed) {
     for (const [code, digest] of rows) seed.set(code, digest);
     fresh = extend(fresh, level, rows.length);
   }
+  const meta = new SqliteCollection(db, "meta");
+  for (let n = 3; n <= 34; n++) {
+    const count = meta.get("operator-index-" + n);
+    if (count === undefined) continue;
+    if (fresh.counts[n]) conflict();
+    const data = indexedLevel(getLevel(n), n);
+    if (data.count !== count) conflict();
+    indexed.set(n, data);
+    fresh = extend(fresh, n, count);
+  }
   return fresh;
 }
 
 // A reassigned level may include codes missing from the local numerical index.
 export function operatorColumns(store, level) {
+  if (store.indexedLevels?.has(level)) return store.indexedLevels.get(level);
   const columns = new Map();
-  for (const short_code of store.window_index.codes()) {
+  for (const short_code of (store.pinnedIndex ?? store.window_index).codes()) {
     if (short_code.length !== level) continue;
     const { left, bottom } = tone_layout_v3(short_code).bounds;
     if (!columns.has(left)) columns.set(left, { left, tiles: [] });
@@ -73,7 +86,7 @@ function commit(p, level, rows) {
   const { store, db } = p;
   if (store.fresh.counts[level]) conflict();
   validate(level, rows);
-  const old = store.window_index;
+  const old = store.pinnedIndex ?? store.window_index;
   const next = source_snapshot(
     old.source_generation,
     (function* () {
@@ -92,7 +105,8 @@ function commit(p, level, rows) {
     throw e;
   }
   store.fresh = extend(store.fresh, level, rows.length);
-  store.window_index = next;
+  if (store.indexedLevels) installIndexedLevels(store, store.indexedLevels, next);
+  else store.window_index = next;
   store.emit("coverage");
 }
 function enable(p) {
@@ -128,7 +142,7 @@ function enable(p) {
 }
 export async function operatorPage(
   p,
-  { run, level, offset = 0, rows, count, receive = false, publish = false, local = false },
+  { run, level, offset = 0, rows, count, receive = false, publish = false, local = false, indexed = false },
 ) {
   const s = p?.store;
   if (
@@ -157,6 +171,35 @@ export async function operatorPage(
     conflict();
   const pinned = s.fresh.counts[level];
   if (publish && (!pinned || receive)) conflict();
+  if (!receive && local && pinned && !offset && !publish)
+    return { count: pinned, scanned: pinned };
+  if (!offset && ((!receive && ((local && !publish) || s.indexedLevels?.has(level))) ||
+      (receive && indexed === true))) {
+    if (receive && (!Number.isSafeInteger(count) || count < 1 || rows)) conflict();
+    if (!pinned) await s.enqueue(() => {
+      if (s.fresh.counts[level]) conflict();
+      const data = indexedLevel(s.flight.getLevel(level), level);
+      if (receive && data.count !== count) conflict();
+      const meta = s.journal.meta;
+      p.db.exec("BEGIN IMMEDIATE");
+      try {
+        meta.set("operator-index-" + level, data.count);
+        meta.set("operator-level-" + level, hash(["indexed", run, level, data.count]));
+        p.db.exec("COMMIT");
+      } catch (e) {
+        p.db.exec("ROLLBACK");
+        throw e;
+      }
+      if (s.flight.receiving?.level === level) s.flight.receiving = null;
+      if (s.flight.preparing?.level === level) s.flight.preparing = null;
+      s.fresh = extend(s.fresh, level, data.count);
+      installIndexedLevels(s, new Map(s.indexedLevels).set(level, data));
+      s.emit("coverage");
+    });
+    const total = s.indexedLevels?.get(level)?.count;
+    if (!total || (receive && total !== count)) conflict();
+    return { scanned: total, count: total, indexed: true };
+  }
   if (
     receive &&
     (!Number.isSafeInteger(count) ||
@@ -186,7 +229,7 @@ export async function operatorPage(
     const codes = receive
       ? null
       : pinned
-        ? [...s.window_index.codes()].filter((c) => c.length === level).sort()
+        ? [...(s.pinnedIndex ?? s.window_index).codes()].filter((c) => c.length === level).sort()
         : levelCodes(s.flight.getLevel, level);
     s.flight[key] = {
       last: Date.now(),
