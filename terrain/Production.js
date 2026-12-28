@@ -27,7 +27,26 @@ import {
 } from "@fracto/sdk/terrain/Cache.js";
 import { LegacyRecovery } from "./LegacyRecovery.js";
 import { digest, publish, publish_group, reject } from "./Publication.js";
+import { stage_file } from "@fracto/sdk/terrain/DurableFile.js";
 import { MAX_MESH_BYTES } from "./Sync.js";
+
+function recordBrowserTimings(metrics, timings) {
+  if (
+    typeof timings !== "string" ||
+    timings.length > 27 ||
+    !/^\d{1,6},\d{1,6},\d{1,6}(,\d{1,6})?$/.test(timings)
+  )
+    return;
+  const names = [
+    "browser_source_ms",
+    "browser_build_ms",
+    "browser_previous_wait_ms",
+    "browser_result_ack_ms",
+  ];
+  timings.split(",").forEach((ms, i) => {
+    if (Number(ms) <= 600000) metrics.record(names[i], Number(ms));
+  });
+}
 
 export class Production {
   constructor(
@@ -578,7 +597,36 @@ export class Production {
       prepare_ms: performance.now() - started,
     };
   }
-  queuePublication(l, size, action) {
+  async preparePublication(l, bytes, result, commit) {
+    if (
+      !this.store.operator ||
+      !this.store.v3 ||
+      l.expected ||
+      l.job.plan.repair
+    )
+      return commit();
+    return this.store.stage(async () => {
+      const { filename, exists } = await this.sync.destination(
+        l.row.code,
+        true,
+      );
+      if (exists) reject("unindexed mesh exists");
+      await l.metrics.time("capacity_ms", () =>
+        this.sync.capacity(this.store.root, bytes.length),
+      );
+      const staged = await l.metrics.time("stage_ms", () =>
+        stage_file(filename, bytes),
+      );
+      try {
+        return await l.metrics.time("publication_ms", () =>
+          commit({ staged, filename, sha256: result.sha256 }),
+        );
+      } finally {
+        await staged.discard();
+      }
+    });
+  }
+  queuePublication(l, action) {
     if (
       !this.store.operator ||
       !this.store.v3 ||
@@ -586,21 +634,20 @@ export class Production {
       l.job.plan.repair
     )
       return this.store.enqueue(() => action());
-    // Reserve the queue position immediately, including during shutdown.
+    // Only flushed files enter the queue. Shutdown also waits for staging.
     // Collect nearby commits while another inventory operation is in flight.
     let group = this.publications;
     if (!group || group.actions.length >= 4) {
-      group = this.publications = { actions: [], bytes: 0 };
+      group = this.publications = { actions: [] };
       group.result = this.store.enqueue(async () => {
         if (this.leases.size > 1 && group.actions.length === 1)
           await new Promise((resolve) => setTimeout(resolve, 8));
         if (this.publications === group) this.publications = null;
-        if (group.actions.length > 1)
-          await this.sync.capacity(this.store.root, group.bytes);
+        // Bytes are already allocated. Check remaining reserve once per group.
+        await this.sync.capacity(this.store.root, 0);
         return publish_group(this.store.journal, group.actions);
       });
     }
-    group.bytes += size;
     const index = group.actions.push(action) - 1;
     return group.result.then((results) => {
       const outcome = results[index];
@@ -879,7 +926,7 @@ export class Production {
       ...window_fields(m),
     };
   }
-  async submit(token, user, bytes) {
+  async submit(token, user, bytes, timings) {
     if (!Buffer.isBuffer(bytes) || bytes.length > MAX_MESH_BYTES)
       reject("invalid mesh size", 413);
     const previous = this.db
@@ -930,6 +977,7 @@ export class Production {
     try {
       let result;
       if (l.window) {
+        const submitted = bytes;
         const submitted_sha256 = digest(bytes),
           submitted_bytes = bytes.length;
         const verified =
@@ -958,7 +1006,7 @@ export class Production {
           submitted_sha256,
           submitted_bytes,
           file: mesh_relative_path(l.row.code, this.store.layout),
-          sha256: digest(bytes),
+          sha256: submitted === compressed ? submitted_sha256 : digest(bytes),
           bytes: bytes.length,
         };
       } else if (user === "local")
@@ -983,36 +1031,40 @@ export class Production {
           ...verified,
         };
       }
-      const queued = performance.now();
-      return await this.queuePublication(l, bytes.length, async append => {
-        l.metrics.record("commit_wait_ms", performance.now() - queued);
-        await l.telemetry.run(() =>
-          publish(
-            this.sync,
-            l.row.code,
-            bytes,
-            l.expected,
-            () => {
-              this.check(token, user);
-              if (!this.eligible(l.row.code)) reject("mesh changed");
-              this.run(
-                "UPDATE production_tiles SET token=?,principal=?,result=? WHERE job=? AND idx=?",
-                token,
-                user,
-                JSON.stringify(result),
-                l.job.id,
-                l.row.idx,
-              );
-            },
-            true,
-            l.window?.metadata,
-            l.window ? () => this.check(token, user, l.row.code) : undefined,
-            l.metrics,
-            append,
-          ),
-        );
-        this.complete(l, "created", result);
-        return result;
+      return await this.preparePublication(l, bytes, result, async (fresh) => {
+        const queued = performance.now();
+        return this.queuePublication(l, async (append) => {
+          l.metrics.record("commit_wait_ms", performance.now() - queued);
+          await l.telemetry.run(() =>
+            publish(
+              this.sync,
+              l.row.code,
+              bytes,
+              l.expected,
+              () => {
+                this.check(token, user);
+                if (!this.eligible(l.row.code)) reject("mesh changed");
+                this.run(
+                  "UPDATE production_tiles SET token=?,principal=?,result=? WHERE job=? AND idx=?",
+                  token,
+                  user,
+                  JSON.stringify(result),
+                  l.job.id,
+                  l.row.idx,
+                );
+              },
+              true,
+              l.window?.metadata,
+              l.window ? () => this.check(token, user, l.row.code) : undefined,
+              l.metrics,
+              append,
+              fresh,
+            ),
+          );
+          if (l.pipeline) recordBrowserTimings(l.metrics, timings);
+          this.complete(l, "created", result);
+          return result;
+        });
       });
     } catch (e) {
       if (e.status === 422) {

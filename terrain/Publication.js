@@ -57,15 +57,16 @@ export async function publish(
   beforeRename,
   metrics,
   append,
-  replica,
+  fresh,
 ) {
+  const replica = fresh && !fresh.staged;
   const { store } = sync,
-    name = replica?.filename ?? (await sync.filename(code, true));
+    name = fresh?.filename ?? (await sync.filename(code, true));
   if (store.inventory.windowed) {
     store.assert_window(code, window_record);
     await store.pin_sources(window_record);
   }
-  if (!replica) await sync.capacity(store.root, bytes.length);
+  if (!fresh) await sync.capacity(store.root, bytes.length);
   if (store.journal.pending.has(code)) reject("pending publication");
   if (expected) {
     if (
@@ -78,20 +79,22 @@ export async function publish(
     if (store.inventory.has(code)) reject("mesh exists");
     if (!replica)
       try {
-        await sync.read_bytes(name);
+        if (fresh) await lstat(name);
+        else await sync.read_bytes(name);
         reject("unindexed mesh exists");
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
       }
   }
   guard();
-  const sha = replica?.sha256 ?? digest(bytes);
+  const sha = fresh?.sha256 ?? digest(bytes);
   const write =
     append ??
     ((events) =>
       events.length === 1
         ? store.journal.append(events[0])
         : store.journal.append_many(events));
+  const intent = performance.now();
   await write([
     store.intent(
       code,
@@ -99,6 +102,7 @@ export async function publish(
       validated && !replica && !store.replicaCode && !store.sync_owner,
     ),
   ]);
+  if (fresh?.staged) metrics?.record("intent_ms", performance.now() - intent);
   // A repair can be paused or lose ownership while its temporary file is
   // being flushed. Check the destination again before replacing it.
   const finalGuard = store.inventory.windowed
@@ -114,7 +118,7 @@ export async function publish(
           }
         } else {
           try {
-            if (replica) await lstat(name);
+            if (fresh) await lstat(name);
             else await sync.read_bytes(name);
             reject("unindexed mesh exists");
           } catch (error) {
@@ -131,9 +135,11 @@ export async function publish(
     written = await trace_activity(
       "mesh.publish",
       () =>
-        replica
-          ? sync.publish_file(name, bytes, finalGuard, true)
-          : durable_replace(name, bytes, finalGuard),
+        fresh?.staged
+          ? fresh.staged.install(finalGuard)
+          : replica
+            ? sync.publish_file(name, bytes, finalGuard, true)
+            : durable_replace(name, bytes, finalGuard),
       {
         bytes: bytes.length,
       },
@@ -146,7 +152,7 @@ export async function publish(
       code,
       true,
       true,
-      replica && replaced && written
+      fresh && replaced && written
         ? {
             stat: written,
             metadata: window_record,

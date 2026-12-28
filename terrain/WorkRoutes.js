@@ -269,7 +269,9 @@ export function work_routes(production, allowed, env = process.env) {
       limit: MAX_MESH_BYTES,
       inflate: false,
     }),
-    safe((req, user) => production.submit(req.params.token, user, req.body)),
+    safe((req, user) =>
+      production.submit(req.params.token, user, req.body, req.query.timings),
+    ),
   );
   return router;
 }

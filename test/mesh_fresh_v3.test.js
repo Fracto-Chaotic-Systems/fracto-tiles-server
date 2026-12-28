@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { freshRequest, freshStore } from "../terrain/FreshStore.js";
 import { probeV3, v3Budget } from "../terrain/FreshV3.js";
 import { MeshFileSync } from "../terrain/Sync.js";
+import { ProductionMetrics } from "../terrain/ProductionMetrics.js";
 import { Production } from "../terrain/Production.js";
 
 async function fixture(t) {
@@ -936,6 +937,30 @@ test("worker verifies five new inputs on a step, preserves mesh bytes and reject
   );
 });
 
+test("catch-up pace follows recent production and expires after idle", () => {
+  let now = 0;
+  const metrics = new ProductionMetrics(() => now);
+  const browser = metrics.stream(10, "browser");
+  const local = metrics.stream(10, "local");
+  const replica = metrics.stream(10, "replica");
+  for (let i = 0; i < 30; i++) {
+    now += 1000;
+    (i % 2 ? browser : local).count("created");
+  }
+  replica.record("commit_wait_ms", 5000);
+  assert.equal(metrics.catchupInterval(16), 0);
+  browser.record("commit_wait_ms", 100);
+  assert.equal(metrics.catchupInterval(16), 0);
+  local.record("commit_wait_ms", 1500);
+  const medium = metrics.catchupInterval(16);
+  assert.ok(medium > 0);
+  browser.record("commit_wait_ms", 5000);
+  assert.ok(metrics.catchupInterval(16) > medium);
+  assert.ok(metrics.catchupInterval(16) < 16000);
+  now += 16000;
+  assert.equal(metrics.catchupInterval(16), 0);
+});
+
 test("operator browsers join mid-batch and share leased tiles in arrival order", async (t) => {
   const { owner, replica: { p, s, policy }, membership_revision } = await paired(t, 2);
   try {
@@ -1040,10 +1065,19 @@ test("operator pipeline sticks to a block, shares abandoned work and groups real
     const gate = new Promise((resolve) => {
       unlock = resolve;
     });
+    const destinations = await Promise.all(
+      [a, c].map((task) => p.sync.filename(task.metadata.short_code, true)),
+    );
+    const readFile = fs.readFile;
+    const reads = t.mock.method(fs, "readFile", async (filename, ...args) => {
+      if (destinations.includes(filename))
+        throw Error("unexpected producer readback");
+      return readFile(filename, ...args);
+    });
     s.enqueue(() => gate);
     const results = Promise.all([
-      p.submit(a.token, "a", one),
-      p.submit(c.token, "c", two),
+      p.submit(a.token, "a", one, "15,23,7,105"),
+      p.submit(c.token, "c", two, "bad,0,1,2"),
     ]);
     try {
       const next = await claim("a");
@@ -1053,16 +1087,116 @@ test("operator pipeline sticks to a block, shares abandoned work and groups real
       assert.equal(other.metadata.short_code, gridCode(2, 0));
       for (let i = 0; i < 500 && p.publications?.actions.length !== 2; i++)
         await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(p.publications?.actions.length, 2);
+      assert.equal(s.staging.size, 2);
+      assert.equal(s.journal.pending.size, 0);
+      for (const name of destinations) {
+        await assert.rejects(fs.stat(name), { code: "ENOENT" });
+        const files = await fs.readdir(path.dirname(name));
+        assert.ok(
+          files.some(
+            (f) =>
+              f.startsWith(path.basename(name) + ".") && f.endsWith(".tmp"),
+          ),
+        );
+      }
     } finally {
       unlock();
     }
     assert.equal((await results).length, 2);
+    reads.mock.restore();
+    assert.equal(s.staging.size, 0);
+    const { timings } = p.metrics
+      .snapshot()
+      .streams.find((r) => r.worker === "browser");
+    for (const name of [
+      "stage_ms",
+      "publication_ms",
+      "capacity_ms",
+      "intent_ms",
+      "commit_wait_ms",
+      "publish_ms",
+      "observation_ms",
+      "commit_ms",
+    ])
+      assert.equal(timings[name].n, 2, name);
+    for (const [name, value] of Object.entries({
+      browser_source_ms: 15,
+      browser_build_ms: 23,
+      browser_previous_wait_ms: 7,
+      browser_result_ack_ms: 105,
+    })) {
+      assert.equal(timings[name].n, 1);
+      assert.equal(timings[name].median, value);
+    }
     assert.deepEqual(batches, [2, 4]);
     assert.equal(s.inventory.summary().ready, 2);
     assert.equal(s.journal.pending.size, 0);
     assert.equal(p.active.created, 2);
   } finally {
     await owner.s.close();
+    await s.close();
+  }
+});
+
+test("staged files are discarded on cancellation and never overwrite an unexpected destination", async (t) => {
+  const { owner, replica, membership_revision } = await paired(t);
+  const { p, s, policy } = owner;
+  try {
+    const run = s.fresh.run;
+    await operatorPage(p, { run, level: 0 });
+    s.flight.getLevel = () => splitColumns([gridCode(0, 0), gridCode(1, 0)]);
+    await operatorPage(p, { run, level: 9, local: true });
+    policy.apply({
+      action: "operator-save",
+      request_id: "staged-nine",
+      levels: [9],
+      expected_revision: policy.state.revision,
+      membership_revision,
+    });
+    p.localDelay = 60000;
+    const submit = async (cancel) => {
+      const task = await p.claim("tab", true);
+      clearInterval(p.timer);
+      const bytes = Buffer.from(
+        (
+          await build_browser_mesh(
+            JSON.parse(p.check(task.token, "tab").json),
+            task.metadata,
+          )
+        ).compressed,
+      );
+      const filename = await p.sync.filename(task.metadata.short_code, true);
+      const queue = p.queuePublication.bind(p);
+      const mock = t.mock.method(p, "queuePublication", async (...args) => {
+        assert.equal(s.staging.size, 1);
+        if (cancel) await p.cancel(p.active.id);
+        else await fs.writeFile(filename, "unexpected");
+        return queue(...args);
+      });
+      await assert.rejects(
+        p.submit(task.token, "tab", bytes),
+        cancel ? /inactive attempt/ : /unindexed mesh exists/,
+      );
+      mock.mock.restore();
+      assert.equal(s.staging.size, 0);
+      assert.equal(s.inventory.summary().ready, 0);
+      assert.equal(s.journal.pending.size, 0);
+      assert.ok(
+        !(await fs.readdir(path.dirname(filename))).some((f) =>
+          f.endsWith(".tmp"),
+        ),
+      );
+      if (cancel) await assert.rejects(fs.stat(filename), { code: "ENOENT" });
+      else {
+        assert.equal(await fs.readFile(filename, "utf8"), "unexpected");
+        await fs.unlink(filename);
+      }
+    };
+    await submit(false);
+    await submit(true);
+  } finally {
+    await replica.s.close();
     await s.close();
   }
 });
@@ -1168,8 +1302,13 @@ test("v3 operator leases two disjoint 16-mesh batches and acknowledges them out 
   const { owner, replica } = await prepareDelivery(t, codes);
   const { p, rep, peer } = owner;
   try {
+    const lane = p.metrics.stream(9, "browser");
+    for (let i = 0; i < 10; i++) lane.record("commit_wait_ms", 2000);
+    assert.ok(p.active);
     const first = rep.claim({ peer }),
       second = rep.claim({ peer });
+    assert.ok(first.pace_ms > 0 && first.pace_ms <= 10000);
+    assert.equal(second.pace_ms, undefined);
     assert.equal(first.more, true);
     assert.ok(!second.more);
     assert.equal(first.records.length, 16);

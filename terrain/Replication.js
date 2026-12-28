@@ -83,6 +83,17 @@ export class MeshReplication {
       return { records: [], audit, identity };
     }
     const batch = this.queue.claim(peer);
+    const production = this.production;
+    if (batch.more && production?.active && !production.active.paused) {
+      const metrics = this.store.productionMetrics;
+      const interval = metrics?.catchupInterval?.(batch.records.length);
+      if (interval) {
+        batch.pace_ms = interval;
+        metrics
+          .stream(production.active.level, "replica")
+          .record("catchup_interval_ms", interval);
+      }
+    }
     this.flight?.check(identity, batch.records, true);
     return { ...batch, identity };
   }

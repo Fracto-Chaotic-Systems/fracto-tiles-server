@@ -77,15 +77,50 @@ export class ProductionMetrics {
     this.now = now;
     this.start = now();
   }
+  // Recent local completions only. The peer must always have headroom
+  // to drain old deliveries while new meshes continue to arrive.
+  completions = [];
+  pressure = 0;
+  pressureAt = -Infinity;
+  catchupInterval(files) {
+    const now = this.now();
+    if (now - this.pressureAt > 15000 || this.pressure < 200) return 0;
+    const recent = this.completions.filter((t) => t > now - 30000);
+    if (!recent.length) return 0;
+    const rate = (recent.length * 60000) / Math.max(10000, now - recent[0]);
+    const headroom =
+      this.pressure >= 1000 ? 30 : this.pressure >= 500 ? 60 : 100;
+    return Math.min(10000, Math.ceil((files * 60000) / (rate + headroom)));
+  }
   stream(level, worker) {
     const key = level + "/" + worker;
     if (!this.streams.has(key)) this.streams.set(key, new Series());
     const series = this.streams.get(key);
     const second = () => Math.floor(this.now() / 1000);
-    const record = (name, ms) => series.record(second(), name, ms);
+    const producing = worker === "browser" || worker === "local";
+    const record = (name, ms) => {
+      if (
+        producing &&
+        name === "commit_wait_ms" &&
+        Number.isFinite(ms) &&
+        ms >= 0
+      ) {
+        const now = this.now();
+        this.pressure =
+          now - this.pressureAt > 15000 ? ms : this.pressure * 0.8 + ms * 0.2;
+        this.pressureAt = now;
+      }
+      series.record(second(), name, ms);
+    };
     return {
       record,
-      count: (key, bytes, amount) => series.add(second(), key, bytes, amount),
+      count: (key, bytes, amount) => {
+        if (producing && key === "created") {
+          this.completions.push(this.now());
+          if (this.completions.length > 512) this.completions.shift();
+        }
+        series.add(second(), key, bytes, amount);
+      },
       async time(name, fn) {
         const begin = performance.now();
         try {

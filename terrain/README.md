@@ -295,6 +295,23 @@ may store levels it does not generate. No existing file is overwritten and
 there is no historical backfill. Run the root test:mesh-sync suite for
 isolated two-peer, restart, integrity, conflict and authorization checks.
 
+## Operator v3 publication and catch-up
+
+For new meshes, `stage_ms` measures private file creation, writing and flushing
+outside the inventory queue. `publication_ms` then includes `commit_wait_ms`,
+intent journaling (`intent_ms`), installation (`publish_ms`), observation
+(`observation_ms`) and inventory commit (`commit_ms`). The owner checks the
+lease, sources and destination before installation. An unchanged file stamp
+allows observation to reuse verified metadata. An uncertain stamp triggers
+disk inspection. Repairs and recovery keep their existing validation paths.
+
+With a backlog and smoothed commit wait of at least 200, 500 or 1000 ms,
+the sender targets recent output plus 100, 60 or 30 meshes per minute,
+respectively. The estimate uses up to 30 seconds of local completions.
+After 15 seconds without a wait sample, or when paused, new claims carry
+no pacing hint. `catchup_interval_ms` records the requested start spacing
+on the replica stream. Actual throughput depends on transfer and receiver time.
+
 ## Automatic v3 receipt processing
 
 ReplicaReceive.js runs only after the authenticated flight route checks the
