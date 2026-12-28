@@ -298,7 +298,8 @@ export default class MeshTargets {
           visited = 0;
         if (this.p.store.operator && this.p.store.v3) {
           let blocks = [];
-          const lanes = Math.min(8, (this.p.browserLimit ?? 1) + 1);
+          // Leave independent blocks available for browsers joining mid-batch.
+          const lanes = 8;
           for (const box of spatial_blocks(
             level,
             data,

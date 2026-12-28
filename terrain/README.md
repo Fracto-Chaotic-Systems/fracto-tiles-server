@@ -400,11 +400,13 @@ tile, paused/disconnected requests cancel, and abandoned source preparations are
 released. Immediate calls without `wait_ms` remain supported and do not jump an
 attached queue. Invalid wait parameters return400; duplicate/full waits return429.
 
-The default is eight browser tiles in flight, within the existing eight-total-lease
-bound. `FRACTO_MESH_BROWSER_LIMIT` remains an optional0–8 work-capacity control;
-it does not limit how many browsers can participate. Zero disables browser work.
-The bounded HTTP backlog holds256 requests/tickets and asks excess callers to
-retry. Source preparation can overlap, while validation/publication retain their
+Operator v3 admits browsers dynamically whenever a tile buffer is free.
+All browsers, local work and pending writes share eight outstanding tile leases.
+A browser with a pending write cannot reserve the next tile ahead of a waiter.
+Zero disables browser work. Positive `FRACTO_MESH_BROWSER_LIMIT` values only
+set a numerical limit in older modes. Dynamic dispatch reports null for
+`workers.capacity` and `rollout.browserLimit`. The bounded HTTP backlog holds
+256 requests or tickets and asks excess callers to retry. Source preparation can overlap, while validation/publication retain their
 existing integrity and concurrency controls. Public `workers` reports aggregate
 `active`, `waiting` and `capacity` counts only. No new account or client enrollment
 is required, and level ownership/overlap checks remain in force.

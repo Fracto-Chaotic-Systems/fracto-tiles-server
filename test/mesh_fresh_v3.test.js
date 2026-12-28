@@ -285,7 +285,7 @@ import {
   nextIndex,
 } from "../terrain/FreshLevels.js";
 
-async function paired(t) {
+async function paired(t, browserLimit = 8) {
   const { open, active, roster, receipt, tile, base } = await fixture(t);
   const a = await receipt(),
     b = await receipt("peer");
@@ -311,6 +311,7 @@ async function paired(t) {
       read_tile: () => tile,
     });
     const p = new Production(sync, {
+      browserLimit,
       localDelay: 0,
       getLevel: s.flight.getLevel,
     });
@@ -933,6 +934,59 @@ test("worker verifies five new inputs on a step, preserves mesh bytes and reject
     build_browser_mesh(partial, m, { workCache: cache }),
     /mismatch/,
   );
+});
+
+test("operator browsers join mid-batch and share leased tiles in arrival order", async (t) => {
+  const { owner, replica: { p, s, policy }, membership_revision } = await paired(t, 2);
+  try {
+    const run = s.fresh.run;
+    await operatorPage(p, { run, level: 0 });
+    s.flight.getLevel = () =>
+      splitColumns(Array.from({ length: 12 }, (_, x) => gridCode(x, 0)));
+    await operatorPage(p, { run, level: 9, local: true });
+    policy.apply({
+      action: "operator-save",
+      request_id: "dynamic-nine",
+      levels: [9],
+      expected_revision: policy.state.revision,
+      membership_revision,
+    });
+    p.localDelay = 60000;
+    const take = (user) => p.waitForClaim(user, true, { pipeline: true, waitMs: 5000 });
+    const first = await take("a");
+    clearInterval(p.timer);
+    const second = await take("b");
+    const third = await take("c");
+    assert.ok(third.token);
+    assert.equal(p.overview().workers.active, 3);
+    assert.equal(p.overview().workers.capacity, null);
+    assert.equal(p.overview().rollout.browserLimit, null);
+    const rest = await Promise.all(["d", "e", "f", "g", "h"].map(take));
+    assert.equal(new Set([first, second, third, ...rest].map(
+      (task) => task.metadata.short_code,
+    )).size, 8);
+    const ninth = take("i");
+    const cancelled = new AbortController();
+    const leave = p.waitForClaim("j", true, { pipeline: true, signal: cancelled.signal });
+    const tenth = take("k");
+    cancelled.abort();
+    assert.equal(await leave, null);
+    assert.equal(p.overview().workers.waiting, 2);
+    p.release(first.token, "a");
+    const next = await ninth;
+    assert.ok(next.token);
+    assert.equal(p.overview().workers.waiting, 1);
+    p.release(second.token, "b");
+    assert.ok((await tenth).token);
+    assert.equal(p.leases.size, 8);
+    await p.drainBrowsers();
+    assert.equal(p.leases.size, 0);
+    assert.equal(p.overview().workers.capacity, 0);
+    assert.equal(await p.claim("a", true), null);
+  } finally {
+    await owner.s.close();
+    await s.close();
+  }
 });
 
 test("operator pipeline sticks to a block, shares abandoned work and groups real SQLite publications", async (t) => {

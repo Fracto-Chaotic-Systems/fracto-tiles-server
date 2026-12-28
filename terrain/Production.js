@@ -49,13 +49,7 @@ export class Production {
     this.db = this.store.journal.db;
     this.jobs = new SqliteCollection(this.db, "production-jobs");
     this.leases = new Map();
-    this.browserClaims = new BrowserClaims(() =>
-      Math.min(
-        this.browserLimit -
-          this.buildingClients(),
-        8 - this.leases.size,
-      ),
-    );
+    this.browserClaims = new BrowserClaims(() => this.availableClaims());
     if (
       !Number.isSafeInteger(browserLimit) ||
       browserLimit < 0 ||
@@ -491,14 +485,14 @@ export class Production {
       workers: {
         active: live.length,
         waiting: this.browserClaims.waiting,
-        capacity: this.browserLimit,
+        capacity: this.dynamicBrowsers ? null : this.browserLimit,
       },
       ...(this.repairs
         ? { repairs: this.repairs.view() }
         : { recovery: this.recovery.overview(this.now()) }),
       queue: this.targets.view(),
       rollout: {
-        browserLimit: this.browserLimit,
+        browserLimit: this.dynamicBrowsers ? null : this.browserLimit,
         browserPrefix: this.browserPrefix,
       },
     };
@@ -535,6 +529,7 @@ export class Production {
     const index = this.store.window_index;
     if (this.readerIndex !== index) {
       this.readerIndex = index;
+      const cacheScale = this.dynamicBrowsers ? 3 : Math.min(3, this.browserLimit + 1);
       this.readWindow = window_codec(this.store.inventory.profile).reader({
         source_generation: this.store.source_identity.source_generation,
         has: (code) => index.has(code),
@@ -544,8 +539,8 @@ export class Production {
             .time("source_ms", () => this.sync.read_tile(code)),
         shared: this.store.v3,
         ...(this.store.operator && this.store.v3 && {
-          capacity: 64 * Math.min(3, this.browserLimit + 1),
-          cache_bytes: 128 * 1024 ** 2 * Math.min(3, this.browserLimit + 1),
+          capacity: 64 * cacheScale,
+          cache_bytes: 128 * 1024 ** 2 * cacheScale,
         }),
         retain_json: !this.store.v3 || this.store.operator,
         expected_digest: this.store.v3
@@ -612,6 +607,17 @@ export class Production {
       if (outcome.status === "rejected") throw outcome.reason;
       return outcome.value;
     });
+  }
+  // Operator browsers come and go. Bound outstanding tile buffers across
+  // local work, browser computation and publication, never client identities.
+  get dynamicBrowsers() {
+    return Boolean(this.store.v3 && this.store.operator && this.browserLimit);
+  }
+  availableClaims() {
+    const remaining = 8 - this.leases.size;
+    return this.dynamicBrowsers
+      ? remaining
+      : Math.min(remaining, this.browserLimit - this.buildingClients());
   }
   buildingClients() {
     return [...this.leases.values()].filter(
@@ -681,7 +687,7 @@ export class Production {
       }
       return null;
     }
-    if (user !== "local" && this.buildingClients() >= this.browserLimit)
+    if (user !== "local" && this.availableClaims() <= 0)
       return null;
     if (automate && this.browserPrefix && !this.active) return null;
     if (automate && !this.active) await this.targets.discover();
@@ -698,6 +704,7 @@ export class Production {
     const mine = [...this.leases.values()].filter((l) => l.user === user);
     if (
       user !== "local" &&
+      !this.dynamicBrowsers &&
       !mine.length &&
       new Set(
         [...this.leases.values()]
