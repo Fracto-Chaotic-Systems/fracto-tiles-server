@@ -1,3 +1,5 @@
+import { MAX_COMPACT_BYTES } from "@fracto/sdk/terrain/CompactMesh.js";
+import { decode_terrain_bytes_v3 } from "@fracto/sdk/terrain/MeshV3.js";
 import { Worker, isMainThread, parentPort } from "node:worker_threads";
 import { trace_activity } from "@fracto/sdk/utils/TelemetryContext.js";
 import { gunzipSync } from "node:zlib";
@@ -14,6 +16,28 @@ function compute(
   { operation, json, metadata, code, identity, bytes, window },
   timing,
 ) {
+  if (operation === "block-inspect") {
+    const raw = gunzipSync(bytes, { maxOutputLength: MAX_COMPACT_BYTES });
+    return decode_terrain_bytes_v3(raw).then(({ metadata: m }) => {
+      if (
+        m.short_code !== metadata.short_code ||
+        m.namespace !== metadata.namespace ||
+        m.source_generation !== metadata.source_generation ||
+        m.source_sha256 !== metadata.source_sha256 ||
+        m.window_sha256 !== metadata.window_sha256 ||
+        m.neighbor_mask !== metadata.neighbor_mask
+      )
+        return false;
+      return {
+        raw_bytes: raw.length,
+        source_sha256: m.source_sha256,
+        vertex_count: m.vertex_count,
+        triangle_count: m.triangle_count,
+        neighbor_mask: m.neighbor_mask,
+        window_sha256: m.window_sha256,
+      };
+    });
+  }
   if (window) {
     if (operation === "audit")
       return import("./MigrationInput.js").then(({ audit_input }) =>

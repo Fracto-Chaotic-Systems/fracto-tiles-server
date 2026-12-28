@@ -42,3 +42,7 @@ Fair-admission tests run twenty clients through two work lanes, verify unique
 assigned-level tiles and FIFO turns, retain priority across bounded HTTP waits,
 overlap source preparation, and clean up cancellations, abandoned work and
 backlog overload. Legacy immediate requests remain supported.
+
+## Operator mesh blocks
+
+The block cases in mesh_fresh_v3.test.js exercise loopback HTTP, SQLite publication, pressure, lost replies, gaps, restart and independent peer delivery. Set FRACTO_BLOCK_BENCH=1 to run all 625 builds in the dense reservation fixture.

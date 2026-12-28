@@ -48,6 +48,7 @@ function recordBrowserTimings(metrics, timings) {
   });
 }
 
+import { BlockProduction } from "./BlockProduction.js";
 export class Production {
   constructor(
     sync,
@@ -97,6 +98,8 @@ export class Production {
     }
     this.browserPrefix = browserPrefix;
     this.targets = new MeshTargets(this, getLevel);
+    this.blocks = new BlockProduction(this);
+    this.store.once?.("closing", () => this.blocks.sweep(true));
     Object.assign(this, { now, leaseMs, localDelay });
     this.db.exec(`CREATE TABLE IF NOT EXISTS production_tiles(
  job TEXT,idx INTEGER,code TEXT,tile TEXT,state TEXT,attempts INTEGER DEFAULT 0,
@@ -287,6 +290,7 @@ export class Production {
     this.browserClaims.wake(true);
   }
   stop(status) {
+    this.blocks.sweep(true);
     clearInterval(this.timer);
     for (const lease of this.leases.values())
       lease.telemetry?.end("canceled", { reason: "production_stopped" });
@@ -411,60 +415,81 @@ export class Production {
     this.browserClaims.wake(true);
   }
   complete(l, state, result) {
-    const j = l.job;
+    this.completeGroup([{ l, state, result }]);
+  }
+  completeGroup(rows) {
+    if (!rows.length) return;
+    const j = rows[0].l.job;
+    const before = { ...j };
+    const started = performance.now();
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.run(
-        "UPDATE production_tiles SET state=?,result=?,token=?,principal=? WHERE job=? AND idx=?",
-        state,
-        JSON.stringify(result),
-        l.token,
-        l.user,
-        j.id,
-        l.row.idx,
-      );
-      if (
-        state === "failed" &&
-        !result.source_code && this.repairs?.defer(l.row.code, result.diagnostic || "build_failed")
-      )
-        j.deferred = (j.deferred || 0) + 1;
-      this.failures.record(
-        j,
-        { ...l.row, attempts: l.row.attempts + 1 },
-        state,
-        result.diagnostic,
-        this.now(),
-        result.source_code && {source_code:result.source_code, client:l.user},
-      );
-      if (result.source_code) j.source_gaps = (j.source_gaps || 0) + 1;
-      j.processed++;
-      j[state]++;
-      if (state === "created") j.bytes = (j.bytes || 0) + result.bytes;
-      j.short_code = l.row.code;
-      if (state === "created" || state === "reused") {
-        j.preview_short_code = l.row.code;
-        if (this.repairs) j.preview_sha256 = result.sha256;
+      for (const { l, state, result } of rows) {
+        this.run(
+          "UPDATE production_tiles SET state=?,result=?,token=?,principal=? WHERE job=? AND idx=?",
+          state,
+          JSON.stringify(result),
+          l.token,
+          l.user,
+          j.id,
+          l.row.idx,
+        );
+        if (
+          state === "failed" &&
+          !result.source_code &&
+          this.repairs?.defer(l.row.code, result.diagnostic || "build_failed")
+        )
+          j.deferred = (j.deferred || 0) + 1;
+        this.failures.record(
+          j,
+          { ...l.row, attempts: l.row.attempts + 1 },
+          state,
+          result.diagnostic,
+          this.now(),
+          result.source_code && {
+            source_code: result.source_code,
+            client: l.user,
+            block: l.block?.id,
+          },
+        );
+        if (result.source_code) j.source_gaps = (j.source_gaps || 0) + 1;
+        j.processed++;
+        j[state]++;
+        if (state === "created") j.bytes = (j.bytes || 0) + result.bytes;
+        j.short_code = l.row.code;
+        if (state === "created" || state === "reused") {
+          j.preview_short_code = l.row.code;
+          if (this.repairs) j.preview_sha256 = result.sha256;
+        }
       }
       this.save(j);
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
+      Object.assign(j, before);
       throw e;
     }
-    if (l.metrics) {
-      l.metrics.count(state, state === "created" ? result.bytes : 0);
-      l.metrics.record("lease_ms", performance.now() - l.started);
+    if (rows[0].l.block)
+      rows[0].l.metrics.record(
+        "block_completion_ms",
+        performance.now() - started,
+      );
+    for (const { l, state, result } of rows) {
+      if (l.metrics) {
+        l.metrics.count(state, state === "created" ? result.bytes : 0);
+        l.metrics.record("lease_ms", performance.now() - l.started);
+      }
+      l.telemetry?.end(
+        state === "failed"
+          ? "failed"
+          : state === "created"
+            ? "completed"
+            : "skipped",
+        { reason: state, bytes: result?.bytes || null },
+      );
+      if (j.target_id && this.targets.run) this.targets.run.processed++;
+      this.leases.delete(l.token);
     }
-    l.telemetry?.end(
-      state === "failed"
-        ? "failed"
-        : state === "created"
-          ? "completed"
-          : "skipped",
-      { reason: state, bytes: result?.bytes || null },
-    );
-    if (j.target_id && this.targets.run) this.targets.run.processed++;
-    this.leases.delete(l.token);
     this.browserClaims.wake(true);
   }
 
@@ -484,6 +509,8 @@ export class Production {
     const live = [
       ...new Set(leases.map((l) => l.user).filter((user) => user !== "local")),
     ];
+    for (const b of this.blocks.blocks.values())
+      if (!b.closed && !live.includes(b.user)) live.push(b.user);
     const job = j
       ? {
           ...this.get(j.id),
@@ -497,6 +524,7 @@ export class Production {
       : null;
     return {
       job,
+      blocks: this.blocks.status(),
       performance: this.metrics.snapshot(
         this.store.fresh ? this.store.inventory.summary().levels : [],
         this.store.fresh?.counts,
@@ -519,11 +547,12 @@ export class Production {
   // Fail closed until a deliberate service restart. Finish any publication
   // already inside the inventory owner before returning pending work to local.
   async drainBrowsers() {
+    this.blocks.sweep(true);
     this.browserLimit = 0;
     this.localAt = this.now();
     await this.store.enqueue(() => {
       for (const lease of this.leases.values())
-        if (lease.user !== "local") this.retry(lease);
+        if (lease.user !== "local" && !lease.accepted) this.retry(lease);
     });
   }
   waitForClaim(user, automate, options = {}) {
@@ -637,18 +666,21 @@ export class Production {
     // Only flushed files enter the queue. Shutdown also waits for staging.
     // Collect nearby commits while another inventory operation is in flight.
     let group = this.publications;
-    if (!group || group.actions.length >= 4) {
-      group = this.publications = { actions: [] };
+    if (!group || group.actions.length >= (l.block ? 16 : 4)) {
+      group = this.publications = { actions: [], completed: [] };
       group.result = this.store.enqueue(async () => {
-        if (this.leases.size > 1 && group.actions.length === 1)
+        if (this.leases.size > 1 && (l.block || group.actions.length === 1))
           await new Promise((resolve) => setTimeout(resolve, 8));
         if (this.publications === group) this.publications = null;
         // Bytes are already allocated. Check remaining reserve once per group.
         await this.sync.capacity(this.store.root, 0);
-        return publish_group(this.store.journal, group.actions);
+        const results = await publish_group(this.store.journal, group.actions);
+        this.completeGroup(group.completed);
+        return results;
       });
     }
-    const index = group.actions.push(action) - 1;
+    const index =
+      group.actions.push((append) => action(append, group.completed)) - 1;
     return group.result.then((results) => {
       const outcome = results[index];
       if (outcome.status === "rejected") throw outcome.reason;
@@ -661,10 +693,15 @@ export class Production {
     return Boolean(this.store.v3 && this.store.operator && this.browserLimit);
   }
   availableClaims() {
-    const remaining = 8 - this.leases.size;
+    const remaining = 8 - this.singleLeases();
     return this.dynamicBrowsers
       ? remaining
       : Math.min(remaining, this.browserLimit - this.buildingClients());
+  }
+  singleLeases() {
+    let count = 0;
+    for (const l of this.leases.values()) if (!l.block) count++;
+    return count;
   }
   buildingClients() {
     return [...this.leases.values()].filter(
@@ -711,7 +748,13 @@ export class Production {
     }
     return take([0, j.total - 1]);
   }
-  async claim(user, automate = false, scheduled = false, pipeline = false) {
+  async claim(
+    user,
+    automate = false,
+    scheduled = false,
+    pipeline = false,
+    reservation = null,
+  ) {
     pipeline = !!(
       pipeline &&
       this.store.operator &&
@@ -734,7 +777,7 @@ export class Production {
       }
       return null;
     }
-    if (user !== "local" && this.availableClaims() <= 0)
+    if (!reservation && user !== "local" && this.availableClaims() <= 0)
       return null;
     if (automate && this.browserPrefix && !this.active) return null;
     if (automate && !this.active) await this.targets.discover();
@@ -743,7 +786,7 @@ export class Production {
       !j ||
       j.paused ||
       j.cancelling ||
-      this.leases.size >= 8 ||
+      (!reservation && this.singleLeases() >= 8) ||
       (j.plan.repair && this.repairs.blocked())
     )
       return null;
@@ -760,12 +803,13 @@ export class Production {
       ).size >= this.browserLimit
     )
       return null;
-    if (mine.length) {
+    if (mine.length && !reservation) {
       if (!pipeline || !mine.every((l) => l.pipeline))
         reject("worker already active", 429);
       if (mine.length > 1 || !mine[0].committing) return null;
     }
-    const row = this.pendingRow(j, user);
+    let row = reservation?.row ?? this.pendingRow(j, user);
+    if (!row && this.blocks.share(j).length) row = this.pendingRow(j, user);
     if (!row) return null;
     const code = row.code,
       token = randomUUID(),
@@ -791,6 +835,7 @@ export class Production {
       token,
       user,
       pipeline,
+      block: reservation?.block,
       policy_revision: this.store.levelPolicy?.state.revision,
       job: j,
       row,
@@ -805,7 +850,8 @@ export class Production {
       row.idx,
     );
     try {
-      if (this.store.fresh) await this.sync.capacity(this.store.root, 1250000);
+      if (this.store.fresh && !reservation)
+        await this.sync.capacity(this.store.root, 1250000);
       const existing = this.store.inventory.get(code);
       if (existing?.status === "ready") {
         const bytes = await this.sync.read_bytes(
@@ -879,15 +925,24 @@ export class Production {
         this.capacityStop();
         throw e;
       }
-      if (this.store.operator && this.store.v3 && e.sourceFailure && this.leases.get(token) === l) {
-        const {source_code, diagnostic} = e.sourceFailure;
-        const notify = user !== "local" &&
-          !this.failures.knownSource(source_code, j.plan.failure_retry ? j.id : null);
+      if (
+        this.store.operator &&
+        this.store.v3 &&
+        e.sourceFailure &&
+        this.leases.get(token) === l
+      ) {
+        const { source_code, diagnostic } = e.sourceFailure;
+        const notify =
+          user !== "local" &&
+          !this.failures.knownSource(
+            source_code,
+            j.plan.failure_retry ? j.id : null,
+          );
         // Commit the incident and job outcome before notifying the claiming browser.
         this.affinity?.delete(user);
-        this.complete(l, "failed", {source_code, diagnostic});
+        this.complete(l, "failed", { source_code, diagnostic });
         return notify
-          ? {source_failure:{code, source_code, diagnostic}}
+          ? { source_failure: { code, source_code, diagnostic } }
           : null;
       }
       if (this.leases.get(token) === l)
@@ -978,10 +1033,13 @@ export class Production {
       let result;
       if (l.window) {
         const submitted = bytes;
-        const submitted_sha256 = digest(bytes),
+        const submitted_sha256 = l.accepted ?? digest(bytes),
           submitted_bytes = bytes.length;
-        const verified =
-          user === "local" && l.localBuild?.compressed === bytes
+        const verified = l.block
+          ? await l.metrics.time("block_validate_ms", () =>
+              this.blocks.publisher.verify(this, l, bytes),
+            )
+          : user === "local" && l.localBuild?.compressed === bytes
             ? l.localBuild
             : await l.telemetry.run(() =>
                 compute_mesh(
@@ -992,7 +1050,9 @@ export class Production {
         if (!verified || !same_window(verified, l.metadata))
           reject("mesh validation failed", 422);
         const { compressed, ...stats } = verified;
-        bytes = Buffer.from(compressed);
+        bytes = Buffer.isBuffer(compressed)
+          ? compressed
+          : Buffer.from(compressed);
         result = {
           ...stats,
           ...(this.store.v3
@@ -1033,7 +1093,7 @@ export class Production {
       }
       return await this.preparePublication(l, bytes, result, async (fresh) => {
         const queued = performance.now();
-        return this.queuePublication(l, async (append) => {
+        return this.queuePublication(l, async (append, completed) => {
           l.metrics.record("commit_wait_ms", performance.now() - queued);
           await l.telemetry.run(() =>
             publish(
@@ -1062,7 +1122,9 @@ export class Production {
             ),
           );
           if (l.pipeline) recordBrowserTimings(l.metrics, timings);
-          this.complete(l, "created", result);
+          if (l.block && completed)
+            completed.push({ l, state: "created", result });
+          else this.complete(l, "created", result);
           return result;
         });
       });
@@ -1084,12 +1146,13 @@ export class Production {
     }
   }
   async tick() {
+    this.blocks.sweep();
     const j = this.active;
     if (!j || this.ticking || j.cancelling) return;
     this.ticking = true;
     try {
       for (const l of this.leases.values())
-        if (!l.committing && l.until <= this.now()) this.retry(l);
+        if (!l.accepted && !l.committing && l.until <= this.now()) this.retry(l);
       if (j.processed === j.total) {
         const completed = [],
           failed_tiles = [];

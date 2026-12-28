@@ -1239,7 +1239,7 @@ test("a writer failing before intent or rename cannot strand another publication
   assert.ok(failed.every((r) => r.reason.message === "disk"));
 });
 
-async function prepareDelivery(t, codes) {
+async function prepareDelivery(t, codes, blocks = false) {
   const { owner, replica, membership_revision } = await paired(t);
   const { s, p, rep, policy, peer } = owner;
   const run = s.fresh.run;
@@ -1268,6 +1268,7 @@ async function prepareDelivery(t, codes) {
     member.apply({ action: "decision", operation, phase: "committed" });
   assert.equal(rep.queue.settings.get(peer).batch, 16);
   p.localDelay = 60000;
+  if(blocks)return {owner,replica};
   for (const code of codes) {
     const task = await p.claim("browser", true);
     clearInterval(p.timer);
@@ -1594,4 +1595,518 @@ test("receiver checks local numerical identity and ownership through publication
   assert.equal(s.journal.pending.size, 0);
   sync.capacity = capacity;
   assert.equal((await deliver(files[1])).results[0].status, "stored");
+});
+
+import {
+  BlockSources,
+  frame as groupFrame,
+  unframe as readGroup,
+  expand as pageMetadata,
+} from "@fracto/sdk/terrain/BlockFrames.js";
+import expressBlocks from "express";
+import { work_routes as blockRoutes } from "../terrain/WorkRoutes.js";
+
+async function square(t, count = 10) {
+  const cleanup = [];
+  t.after(async () => {
+    for (const fn of cleanup.reverse()) await fn();
+  });
+  const {
+    replica: { p, s, policy },
+    membership_revision,
+  } = await paired({ after: (fn) => cleanup.push(fn) });
+  const run = s.fresh.run;
+  await operatorPage(p, { run, level: 0 });
+  s.flight.getLevel = () =>
+    splitColumns(
+      Array.from({ length: count }, (_, x) =>
+        gridCode(x % 25, Math.floor(x / 25)),
+      ),
+    );
+  await operatorPage(p, { run, level: 9, local: true });
+  policy.apply({
+    action: "operator-save",
+    request_id: "square-nine",
+    levels: [9],
+    expected_revision: policy.state.revision,
+    membership_revision,
+  });
+  p.localDelay = 60000;
+  return p;
+}
+
+test("block route deduplicates sources and publishes accepted siblings after disconnect", async (t) => {
+  const p = await square(t),
+    s = p.store,
+    app = expressBlocks();
+  const origin = "http://localhost:3106";
+  app.use(
+    "/mesh-work",
+    blockRoutes(p, new Set(), {
+      FRACTO_MESH_LAB_BYPASS: "true",
+      FRACTO_ADMIN_SYNC_LAB_BYPASS: "true",
+      FRACTO_AUTH_MODE: "none",
+      FRACTO_AUTH_REQUIRED: "false",
+      FRACTO_UI_ORIGIN: origin,
+    }),
+  );
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((r) => server.once("listening", r));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const send = (action, body, auth = true) =>
+    fetch(
+      "http://127.0.0.1:" +
+        server.address().port +
+        "/mesh-work/blocks/v1/" +
+        action,
+      {
+        method: action === "results" ? "PUT" : "POST",
+        headers: {
+          "content-type":
+            action === "results"
+              ? "application/octet-stream"
+              : "application/json",
+          origin,
+          "X-Fracto-Mesh-Client": auth
+            ? "00000000-0000-4000-8000-000000000007"
+            : "bad",
+        },
+        body: action === "results" ? body : JSON.stringify(body),
+      },
+    );
+  assert.equal((await send("claim", {}, false)).status, 403);
+  const offer = await (await send("claim", { request_id: "a" })).json();
+  clearInterval(p.timer);
+  assert.equal(offer.codes?.length, 10, JSON.stringify(offer));
+  assert.deepEqual(
+    await (await send("claim", { request_id: "a" })).json(),
+    offer,
+  );
+  assert.equal(p.leases.size, 0);
+  const ref = { id: offer.id, generation: offer.generation };
+  const response = await send("sources", { ...ref, cursor: 0 });
+  assert.equal(response.status, 200);
+  const { header, parts } = readGroup(await response.arrayBuffer());
+  const rows = pageMetadata(header);
+  assert.equal(rows.length, 6);
+  assert.equal(parts.length, 8);
+  const cache = new Map(),
+    results = [],
+    data = [];
+  for (const m of rows) {
+    const codes = new Set(
+      [m, ...m.slots].filter(Boolean).map((s) => s.short_code),
+    );
+    const block = header.sources.flatMap(([code], i) =>
+      codes.has(code) && !cache.has(code) ? [[code, parts[i]]] : [],
+    );
+    const result = await build_browser_mesh({ work_version: 3, block }, m, {
+      workCache: cache,
+    });
+    data.push(result.compressed);
+    results.push({
+      code: m.short_code,
+      window: m.window_sha256,
+      sha: result.submitted_sha256,
+      timings: "100,50,0",
+    });
+  }
+  const second = readGroup(
+    await (
+      await send("sources", { ...ref, cursor: 1, cache: header.sources })
+    ).arrayBuffer(),
+  );
+  assert.equal(second.parts.filter((b) => b.length).length, 2);
+  assert.equal(second.header.done, true);
+  results[2].sha = "0".repeat(64);
+  const payload = () => groupFrame({ ...ref, sequence: 0, results }, data);
+  let unlock;
+  const gate = new Promise((r) => {
+    unlock = r;
+  });
+  s.enqueue(() => gate);
+  try {
+    const pressure = t.mock.method(p.blocks.publisher, "credits", () => 0);
+    const busy = await send("results", payload());
+    assert.equal(busy.status, 429);
+    assert.equal(busy.headers.get("retry-after"), "1");
+    pressure.mock.restore();
+    const put = await send("results", payload());
+    assert.equal(put.status, 202);
+    const ack = await put.json();
+    assert.equal(ack.accepted, "110111");
+    assert.deepEqual(await (await send("results", payload())).json(), ack);
+    results[2].sha = "1".repeat(64);
+    assert.equal((await send("results", payload())).status, 409);
+    assert.equal(s.inventory.summary().ready, 0);
+    const progress = await (
+      await send("progress", { ...ref, release: true })
+    ).json();
+    assert.equal(progress.pending, 5);
+  } finally {
+    unlock();
+  }
+  for (let i = 0; i < 500 && p.blocks.status().bytes; i++)
+    await new Promise((r) => setTimeout(r, 10));
+  const q = await (await send("progress", ref)).json();
+  assert.equal(
+    q.events.filter((e) => e.status === "ready").length,
+    5,
+    JSON.stringify(q),
+  );
+  assert.equal(s.inventory.summary().ready, 5);
+  assert.equal(p.active.created, 5);
+  assert.equal(s.journal.pending.size, 0);
+  assert.equal(p.leases.size, 0);
+  const metrics = p.metrics
+    .snapshot()
+    .streams.find((s) => s.worker === "browser");
+  assert.equal(metrics.block_verified, 1);
+  assert.equal(metrics.block_accepted, 5);
+  for (const k of [
+    "block_claim_ms",
+    "block_source_ms",
+    "block_accept_ms",
+    "block_validate_ms",
+    "block_ready_ms",
+    "block_wait_ms",
+    "block_body_ms",
+  ])
+    assert.ok(metrics.timings[k]?.n, k);
+  const rest = await p.blocks.claim("next", { request_id: "b" });
+  assert.equal(rest.codes.length, 5);
+  assert.ok(rest.codes.includes(rows[2].short_code));
+});
+
+test("block lease splitting, local dispatch, expiry and stale generation never overlap", async (t) => {
+  const p = await square(t, 12);
+  const a = await p.blocks.claim("a", { request_id: "a" });
+  clearInterval(p.timer);
+  const b = await p.blocks.claim("b", { request_id: "b" });
+  assert.equal(b.codes.length, 6);
+  const local = await p.claim("local");
+  assert.ok(local.token);
+  const A = p.blocks.blocks.get(a.id),
+    B = p.blocks.blocks.get(b.id);
+  assert.equal(
+    new Set(
+      [...A.todo, ...B.todo]
+        .map((r) => r.code)
+        .concat(local.metadata.short_code),
+    ).size,
+    12,
+  );
+  assert.throws(() => p.blocks.progress("a", { id: a.id, generation: "bad" }));
+  assert.throws(() => p.blocks.progress("b", a));
+  const page = readGroup(await p.blocks.sources("a", { ...a, cursor: 0 }));
+  assert.ok(page.header.centres.every((m) => !b.codes.includes(m.short_code)));
+  A.until = 0;
+  B.until = 0;
+  p.blocks.sweep();
+  assert.equal(p.leases.size, 1);
+  assert.throws(() => p.blocks.get(a.id, "a", a.generation));
+  const c = await p.blocks.claim("c", { request_id: "c" });
+  assert.equal(c.codes.length, 11);
+});
+
+async function blockPayload(p, offer, user = "tab") {
+  const { header, parts } = readGroup(
+    await p.blocks.sources(user, { ...offer, cursor: 0 }),
+  );
+  const data = [],
+    results = [],
+    cache = new Map();
+  for (const m of pageMetadata(header)) {
+    const codes = new Set(
+      [m, ...m.slots].filter(Boolean).map((s) => s.short_code),
+    );
+    const block = header.sources.flatMap(([code], i) =>
+      codes.has(code) && !cache.has(code) ? [[code, parts[i]]] : [],
+    );
+    const built = await build_browser_mesh({ block, work_version: 3 }, m, {
+      workCache: cache,
+    });
+    results.push({
+      code: m.short_code,
+      window: m.window_sha256,
+      sha: built.submitted_sha256,
+    });
+    data.push(built.compressed);
+  }
+  return {
+    data,
+    results,
+    wire: () =>
+      Buffer.from(
+        groupFrame(
+          { id: offer.id, generation: offer.generation, sequence: 0, results },
+          data,
+        ),
+      ),
+  };
+}
+
+async function drainBlocks(p) {
+  for (let i = 0; i < 600 && p.blocks.status().bytes; i++)
+    await new Promise((r) => setTimeout(r, 10));
+  assert.equal(p.blocks.status().bytes, 0);
+}
+
+test("block publication preserves independent v3 files and replicates the fast path after an offline interval", async (t) => {
+  const cleanup = [];
+  t.after(async () => {
+    for (const fn of cleanup.reverse()) await fn();
+  });
+  const codes = Array.from({ length: 5 }, (_, i) => gridCode(i, 0));
+  const { owner, replica } = await prepareDelivery(
+    { after: (fn) => cleanup.push(fn) },
+    codes,
+    true,
+  );
+  const { p, rep, peer } = owner;
+  const offer = await p.blocks.claim("tab", { request_id: "rep" });
+  clearInterval(p.timer);
+  const result = await blockPayload(p, offer);
+  const ack = p.blocks.results("tab", result.wire());
+  assert.equal(ack.accepted, "11111");
+  await drainBlocks(p);
+  assert.equal(p.active.created, 5);
+  assert.equal(p.blocks.progress("tab", offer).events.length, 5);
+  const batch = rep.claim({ peer });
+  assert.equal(batch.records.length, 5);
+  const { files } = await rep.read({ ...batch, peer });
+  const { results } = await replica.rep.receive(
+    { identity: batch.identity, files },
+    true,
+  );
+  assert.ok(
+    results.every((r) => r.status === "stored"),
+    JSON.stringify(results),
+  );
+  rep.queue.finish({ peer, lease: batch.lease, results });
+  for (const record of batch.records)
+    assert.ok(replica.s.is_validated(record.short_code, record.sha256));
+});
+
+test("block preparation journals a source gap before stopping just its tab", async (t) => {
+  const p = await square(t, 12),
+    bad = gridCode(0, 0);
+  const read = p.sync.read_tile;
+  p.sync.read_tile = (c) => (c === bad ? null : read(c));
+  const offer = await p.blocks.claim("tab", { request_id: "gap" });
+  clearInterval(p.timer);
+  const { header } = readGroup(
+    await p.blocks.sources("tab", { ...offer, cursor: 0 }),
+  );
+  assert.equal(header.gap.source_code, bad);
+  assert.equal(
+    p.db
+      .prepare("SELECT block FROM mesh_source_blocks WHERE code=?")
+      .get(header.gap.code).block,
+    offer.id,
+  );
+  assert.ok(p.failures.knownSource(bad));
+  const b = await p.blocks.claim("other", { request_id: "continues" });
+  assert.ok(b.codes.length);
+  const more = readGroup(await p.blocks.sources("other", { ...b, cursor: 0 }));
+  assert.ok(more.header.centres.length);
+  assert.equal(more.header.gap, undefined);
+});
+
+test("block lost before publication reopens pending, durable siblings survive the restart", async (t) => {
+  const p = await square(t, 8);
+  const offer = await p.blocks.claim("tab", { request_id: "old" });
+  clearInterval(p.timer);
+  const { wire } = await blockPayload(p, offer);
+  const pump = p.blocks.publisher.pump;
+  p.blocks.publisher.pump = () => {};
+  p.blocks.results("tab", wire());
+  assert.equal(p.active.processed, 0);
+  // Simulate process loss before any file has reached the journal.
+  const restarted = new Production(p.sync, {
+    getLevel: p.store.flight.getLevel,
+    localDelay: 60000,
+  });
+  clearInterval(restarted.timer);
+  clearInterval(restarted.repairs.timer);
+  t.after(() => clearInterval(restarted.timer));
+  const next = await restarted.blocks.claim("new", { request_id: "again" });
+  assert.deepEqual(next.codes, offer.codes);
+  assert.throws(
+    () => restarted.blocks.results("tab", wire()),
+    /inactive block/,
+  );
+  p.blocks.publisher.pump = pump;
+  p.active = null;
+  p.leases.clear();
+  p.blocks.publisher.pump();
+  await drainBlocks(p);
+  restarted.blocks.release(restarted.blocks.blocks.get(next.id));
+});
+
+test("block strict mode accepts out-of-order groups before either commits", async (t) => {
+  const p = await square(t, 3);
+  const offer = await p.blocks.claim("tab", {
+    request_id: "strict",
+    strict: true,
+  });
+  clearInterval(p.timer);
+  const { data, results } = await blockPayload(p, offer);
+  const send = (sequence, start, end) =>
+    p.blocks.results(
+      "tab",
+      Buffer.from(
+        groupFrame(
+          {
+            id: offer.id,
+            generation: offer.generation,
+            sequence,
+            results: results.slice(start, end),
+          },
+          data.slice(start, end),
+        ),
+      ),
+    );
+  assert.equal(send(1, 1, 3).accepted, "11");
+  assert.equal(send(0, 0, 1).accepted, "1");
+  assert.equal(p.blocks.progress("tab", offer).pending, 3);
+  assert.equal(p.active.created, 0);
+  await drainBlocks(p);
+  assert.equal(p.active.created, 3);
+  const metrics = p.metrics
+    .snapshot()
+    .streams.find((s) => s.worker === "browser");
+  assert.equal(metrics.block_verified, 3);
+  assert.equal(metrics.block_groups, 2);
+  assert.equal(metrics.block_submitted, 3);
+  assert.ok(
+    metrics.block_result_bytes >= data.reduce((n, b) => n + b.byteLength, 0),
+  );
+  assert.ok(metrics.timings.block_completion_ms.n);
+});
+
+test("block mismatched reference quarantines this client and logs the exact cohort", async (t) => {
+  const p = await square(t, 3);
+  const offer = await p.blocks.claim("tab", { request_id: "wrong" });
+  clearInterval(p.timer);
+  const { wire, data, results } = await blockPayload(p, offer);
+  data[0] = data[1];
+  results[0].sha = results[1].sha;
+  const ack = p.blocks.results("tab", wire());
+  assert.equal(ack.accepted, "111");
+  await drainBlocks(p);
+  assert.equal(p.active.created, 2);
+  assert.ok(p.blocks.publisher.strict.has("tab"));
+  assert.equal(
+    p.store.journal.meta.get("block-mismatch-" + offer.id).code,
+    offer.codes[0],
+  );
+  assert.equal(
+    p.blocks.progress("tab", offer).events.filter((e) => e.status === "failed")
+      .length,
+    1,
+  );
+});
+
+test("block dense square reserves 625 centres without loading numerical windows", async (t) => {
+  const p = await square(t, 625);
+  const started = performance.now();
+  const offer = await p.blocks.claim("dense", { request_id: "initial" });
+  clearInterval(p.timer);
+  assert.equal(offer.codes.length, 625);
+  assert.equal(offer.mask, "1".repeat(625));
+  assert.equal(p.leases.size, 0);
+  assert.equal(p.readWindow, null);
+  if (!process.env.FRACTO_BLOCK_BENCH) return;
+  const cache = new Map();
+  const retained = new BlockSources();
+  let index = 0;
+  let cursor = 0,
+    seq = 0,
+    data = [],
+    results = [],
+    sourceBytes = 0;
+  async function flush() {
+    if (!data.length) return;
+    const packet = Buffer.from(
+      groupFrame(
+        {
+          id: offer.id,
+          generation: offer.generation,
+          sequence: seq++,
+          results,
+        },
+        data,
+      ),
+    );
+    while (p.blocks.publisher.credits() < packet.length)
+      await new Promise((r) => setTimeout(r, 50));
+    const ack = p.blocks.results("dense", packet);
+    assert.ok(ack.states.every((x) => x === "accepted"));
+    data = [];
+    results = [];
+  }
+  for (;;) {
+    const { header, parts } = readGroup(
+      await p.blocks.sources("dense", {
+        ...offer,
+        cursor,
+        cache: retained.hints(
+          offer.codes.slice(index, index + 6),
+          [...cache].map(([c, s]) => [c, s.source_sha256]),
+        ),
+      }),
+    );
+    const frames = new Map(
+      header.sources.flatMap(([code], i) =>
+        parts[i].length ? [[code, parts[i]]] : [],
+      ),
+    );
+    retained.remember(header, frames);
+    index += header.centres.length;
+    sourceBytes += parts.reduce((sum, x) => sum + x.length, 0);
+    for (const m of pageMetadata(header)) {
+      const need = new Set(
+        [m, ...m.slots].filter(Boolean).map((s) => s.short_code),
+      );
+      const block = header.sources.flatMap(([code]) =>
+        need.has(code) && !cache.has(code) ? [[code, frames.get(code)]] : [],
+      );
+      const built = await build_browser_mesh({ block, work_version: 3 }, m, {
+        workCache: cache,
+      });
+      data.push(built.compressed);
+      results.push({
+        code: m.short_code,
+        window: m.window_sha256,
+        sha: built.submitted_sha256,
+      });
+      if (data.length === 16) await flush();
+    }
+    cursor = header.next;
+    if (header.done) break;
+  }
+  await flush();
+  await drainBlocks(p);
+  const stats = p.metrics
+    .snapshot()
+    .streams.find((r) => r.worker === "browser");
+  assert.equal(p.active.created, 625);
+  assert.equal(p.store.inventory.summary().ready, 625);
+  assert.equal(seq, 40);
+  assert.equal(stats.block_repeat_sources, 0);
+  t.diagnostic(
+    JSON.stringify({
+      ms: performance.now() - started,
+      groups: seq,
+      sourceBytes,
+      pages: cursor,
+      distinct: stats.block_sources,
+      repeated: stats.block_repeat_sources,
+      checked: stats.block_verified,
+    }),
+  );
 });

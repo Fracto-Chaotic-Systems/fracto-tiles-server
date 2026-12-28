@@ -436,3 +436,7 @@ inactive and paused UI views close immediately; overview/trace handoff keeps one
 viewer identity. Private short leases and worker shared flags stop stale capture;
 late records from older windows cannot appear as current activity. Readiness and
 incomplete trace boundaries remain explicit. See root ADR-0019/runtime docs.
+
+## Operator mesh blocks
+
+BlockProduction.js reserves eligible squares for operator tabs and materializes short strips on demand. BlockPublisher.js limits queued bytes and concurrency, samples numerical comparisons and feeds the existing publication and replication path. Production status reports block credits, queue age and performance streams. FRACTO_MESH_BLOCKS=0 disables claims and FRACTO_MESH_BLOCK_STRICT=1 forces full comparison.

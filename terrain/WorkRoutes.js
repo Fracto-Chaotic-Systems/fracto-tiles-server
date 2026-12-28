@@ -60,9 +60,14 @@ const safe = (fn) => async (req, res) => {
     if (res.destroyed) return;
     res.set("Cache-Control", "no-store");
     if (result == null) res.sendStatus(204);
+    else if (result instanceof Uint8Array)
+      res
+        .type("application/octet-stream")
+        .send(Buffer.from(result.buffer, result.byteOffset, result.byteLength));
     else res.json(result);
   } catch (e) {
     if (res.destroyed) return;
+    if (e.status === 429) res.set("Retry-After", "1");
     res
       .status(e.status || 503)
       .json({ error: e.status ? e.message : "Mesh operation failed" });
@@ -96,7 +101,12 @@ function claim_route(production, automate, allowed, env) {
     )
       throw Object.assign(Error("incompatible_mesh_worker"), { status: 409 });
     if (req.query.wait_ms === undefined)
-      return production.claim(user, automate, false, req.query.pipeline === "1");
+      return production.claim(
+        user,
+        automate,
+        false,
+        req.query.pipeline === "1",
+      );
     const wait = req.query.wait_ms;
     if (
       typeof wait !== "string" ||
@@ -214,6 +224,45 @@ export function work_routes(production, allowed, env = process.env) {
     express.json({ limit: "4kb" }),
     safe((req) => production.targets.change(req.body)),
   );
+  if (production.blocks) {
+    const root = "/blocks/v1/";
+    for (const action of ["claim", "sources", "progress"]) {
+      router.post(
+        root + action,
+        express.json({ limit: "64kb" }),
+        safe(async (req, user, res) => {
+          if (!req.body || Array.isArray(req.body))
+            throw Object.assign(Error("block request required"), {
+              status: 400,
+            });
+          const result = await production.blocks[action](user, req.body);
+          if (result === null) res.set("Retry-After", "1");
+          return result;
+        }),
+      );
+    }
+    router.put(
+      root + "results",
+      (req, res, next) => {
+        req.meshStarted = performance.now();
+        next();
+      },
+      express.raw({
+        type: "application/octet-stream",
+        inflate: false,
+        limit: MAX_MESH_BYTES + 256 * 1024 + 4,
+      }),
+      safe((req, user, res) => {
+        const receipt = production.blocks.results(
+          user,
+          req.body,
+          performance.now() - req.meshStarted,
+        );
+        res.status(202);
+        return receipt;
+      }),
+    );
+  }
   router.post("/automate", claim_route(production, true, allowed, env));
   for (const action of ["pause", "resume", "cancel"]) {
     router.post(

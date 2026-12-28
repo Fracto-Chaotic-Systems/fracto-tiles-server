@@ -17,6 +17,7 @@ export default class MeshFailures {
       CREATE TABLE IF NOT EXISTS mesh_source_incidents(
         ns TEXT, code TEXT, job TEXT, source TEXT, client TEXT, diagnostic TEXT, at INTEGER,
         PRIMARY KEY(ns,code,job));
+      CREATE TABLE IF NOT EXISTS mesh_source_blocks(ns TEXT,code TEXT,job TEXT,block TEXT, PRIMARY KEY(ns,code,job));
       CREATE INDEX IF NOT EXISTS mesh_source_lookup ON mesh_source_incidents(ns,source);
       CREATE INDEX IF NOT EXISTS mesh_gap_lookup ON mesh_failures(ns,reason,level,status);
       CREATE TABLE IF NOT EXISTS mesh_failure_import(ns TEXT PRIMARY KEY);`);
@@ -101,6 +102,7 @@ export default class MeshFailures {
     if (incident)
       this.p.run("INSERT INTO mesh_source_incidents VALUES(?,?,?,?,?,?,?)",
         this.ns, row.code, job.id, incident.source_code, incident.client, diagnostic, at);
+    if (incident?.block) this.p.run("INSERT INTO mesh_source_blocks VALUES(?,?,?,?)", this.ns, row.code, job.id, incident.block);
     this.p.run(
       `INSERT INTO mesh_failures VALUES(?,?,?,?,?,?,?,?,?,?,'open',NULL)
       ON CONFLICT(ns,code) DO UPDATE SET tile=excluded.tile,job=excluded.job,
@@ -150,7 +152,7 @@ export default class MeshFailures {
       )
       .all(...args, index * 25);
     const incident = this.db.prepare(
-      "SELECT source AS source_code,client FROM mesh_source_incidents WHERE ns=? AND code=? AND job=?"
+      "SELECT source AS source_code,client,block FROM mesh_source_incidents LEFT JOIN mesh_source_blocks USING(ns,code,job) WHERE ns=? AND code=? AND job=?"
     );
     for (const r of rows) {
       if (r.reason === "source_gap") Object.assign(r, incident.get(this.ns, r.code, r.job));
