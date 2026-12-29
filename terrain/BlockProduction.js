@@ -118,6 +118,53 @@ export class BlockProduction {
     if (!b) return [];
     return this.relinquish(b, Math.min(amount, Math.ceil(b.todo.length / 2)));
   }
+  // Sources of a strip nobody has read before. The browser takes the first
+  // look: it unpacks and checks them and answers with their digests, which are
+  // recorded here. One it could not read, or that has no stored file, is read
+  // on the server, which records the gap.
+  async learn(b, sources, digests) {
+    const { stored } = this.p,
+      { window_index } = this.p.store;
+    for (const entry of digests) {
+      if (!Array.isArray(entry) || !b.asked?.has(entry[0]))
+        reject("unexpected source digest", 400);
+      const [code, sha] = entry;
+      if (sha === null) stored.doubt([code]);
+      else if (!/^[a-f0-9]{64}$/.test(sha)) reject("invalid source digest", 400);
+    }
+    await Promise.all(
+      digests.map(async ([code, sha]) => {
+        if (!sha || window_index.digest(code)) return;
+        await window_index.bulk(code, sha);
+        b.metrics.count("learned_sources");
+      }),
+    );
+    const unseen = [...sources].filter(
+      (code) =>
+        window_index.has(code) &&
+        !window_index.digest(code) &&
+        stored.trusts(code),
+    );
+    const files = await b.metrics.time("bulk_prefetch_ms", () =>
+      Promise.all(unseen.map((code) => stored.load(code))),
+    );
+    b.asked ??= new Set();
+    const answer = new Map();
+    let size = 0;
+    for (const [i, data] of files.entries()) {
+      if (!data || data.length > PAGE) continue;
+      if (size + data.length > PAGE) break;
+      size += data.length;
+      answer.set(unseen[i], data);
+      b.asked.add(unseen[i]);
+      b.seen.add(unseen[i]);
+    }
+    if (!answer.size) return null;
+    b.estimate = size / answer.size;
+    b.metrics.count("block_sources", 0, answer.size);
+    b.metrics.count("block_source_bytes", 0, size);
+    return answer;
+  }
   // The identity of a centre when every source of its window is pinned and in
   // the current strip, so that a missing or doubtful one takes the full path.
   async describe(b, code) {
@@ -176,6 +223,7 @@ export class BlockProduction {
     b.previous = null;
     b.older = null;
     b.strip = null;
+    b.asked = null;
     b.seen.clear();
     b.until = this.p.now() + 2 * this.p.leaseMs;
     this.p.browserClaims.wake(true);
@@ -299,7 +347,7 @@ export class BlockProduction {
     return offer;
   }
   async sources(user, body) {
-    const { id, generation, cursor, cache = [], offset = 0 } = body;
+    const { id, generation, cursor, cache = [], offset = 0, digests } = body;
     const b = this.get(id, user, generation),
       p = this.p;
     if (
@@ -308,7 +356,9 @@ export class BlockProduction {
       offset < 0 ||
       !Array.isArray(cache) ||
       cache.length > (b.bulk ? BULK_SOURCES : 64) ||
-      cache.some((h) => !Array.isArray(h) || h.length !== 2)
+      cache.some((h) => !Array.isArray(h) || h.length !== 2) ||
+      (digests !== undefined &&
+        (!Array.isArray(digests) || digests.length > BULK_SOURCES))
     )
       reject("invalid source request", 400);
     if (p.targets.config.paused || b.j.paused) reject("paused", 409);
@@ -344,6 +394,15 @@ export class BlockProduction {
           if (b.bulk) {
             const strip = planStrip(b.todo, p.store.window_index, b.estimate);
             centres = strip.count;
+            if (digests && p.stored && p.store.window_index.bulk) {
+              const files = await this.learn(b, strip.sources, digests);
+              this.get(id, user, generation);
+              if (files)
+                return frame(
+                  { id, cursor, learn: true, sources: [...files.keys()] },
+                  [...files.values()],
+                );
+            }
             const reader = p.windowReader();
             // Claim handles missing sources in order and logs the first gap.
             b.metrics.count("bulk_dependencies", 0, strip.sources.size);

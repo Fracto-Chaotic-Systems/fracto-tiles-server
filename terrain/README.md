@@ -445,4 +445,6 @@ BlockProduction.js reserves eligible squares for operator tabs and materializes 
 
 For v3 operator blocks, only a lab principal with the negotiated v3-blocks-2 offer can submit trusted geometry. The owner uses the lease window and worker counts, skips producer-side decoding and sampling, and batches storage work. Set FRACTO_MESH_BLOCK_STRICT=1 for full comparisons. A bad lab result may be stored and replicated. The durable outbox can reuse compressed bytes from a bounded recent-file cache.
 
-StoredSources.js sends sources that were checked and pinned before as their stored files, without unpacking them. The browser compares each with its pinned digest. Sources in doubt or without a file take the full path in the window reader. FRACTO_MESH_STORED_SOURCES=false turns this off.
+StoredSources.js sends sources that were checked and pinned before as their stored files, without unpacking them. The browser compares each with its pinned digest. Sources in doubt or without a file take the full path in the window reader. FRACTO_MESH_STORED_SOURCES=false turns this off. Sources nobody has read before go to the tab first, which answers with their digests (BlockProduction.learn).
+
+A receiver in operator mode stores meshes of its paired server on their SHA-256, receipt and window identity (accept_peer_mesh, root ADR-0038), without decoding geometry or reading sources. FRACTO_MESH_TRUST_PEER=false restores the full check.

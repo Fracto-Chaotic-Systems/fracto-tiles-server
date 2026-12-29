@@ -1364,7 +1364,59 @@ test("v3 operator leases two disjoint 16-mesh batches and acknowledges them out 
   }
 });
 
+// The receiver as it was before ADR-0038: decode every mesh, read its sources.
+function distrustPeer(t) {
+  process.env.FRACTO_MESH_TRUST_PEER = "false";
+  t.after(() => delete process.env.FRACTO_MESH_TRUST_PEER);
+}
+
+test("a mesh from the trusted peer is stored on its checksum and window, without reading a tile", async (t) => {
+  const { replica, batch, files } = await deliveryFixture(t);
+  const { s, rep, p } = replica;
+  rep.sync.read_tile = async () => {
+    throw Error("unexpected source read");
+  };
+  const deliver = (files) =>
+    rep.receive({ identity: batch.identity, files }, true);
+  const damaged = Buffer.from(files[0].data, "base64");
+  damaged[damaged.length >> 1] ^= 1;
+  await assert.rejects(
+    deliver([{ ...files[0], data: damaged.toString("base64") }]),
+    /mesh_checksum_mismatch/,
+  );
+  const { results } = await deliver(files);
+  assert.ok(results.every((r) => r.status === "stored"));
+  for (const { record: r } of files) {
+    assert.ok(s.is_validated(r.short_code, r.sha256));
+    assert.match(s.window_index.digest(r.short_code), /^[a-f0-9]{64}$/);
+    assert.equal(
+      (await rep.sync.read_bytes(await rep.sync.filename(r.short_code))).length,
+      r.bytes,
+    );
+  }
+  const lane = p.metrics
+    .snapshot()
+    .streams.find((s) => s.worker === "replica");
+  assert.equal(lane.received, 8);
+});
+
+test("a fingerprint that differs from the one recorded here is refused, also from the trusted peer", async (t) => {
+  const { replica, batch, files } = await deliveryFixture(t, 4);
+  const { s, rep } = replica;
+  const [first, second] = files.map((f) => f.record.short_code);
+  await s.window_index.bulk(first, "e".repeat(64));
+  const { results } = await rep.receive(
+    { identity: batch.identity, files: files.slice(0, 2) },
+    true,
+  );
+  assert.deepEqual(results.map((r) => r.status), ["retry", "stored"]);
+  assert.equal(s.inventory.has(first), false);
+  assert.equal(s.window_index.digest(first), "e".repeat(64));
+  assert.ok(s.inventory.has(second));
+});
+
 test("flight receiver groups fresh publications, learns only missing sources and reports stage timings", async (t) => {
+  distrustPeer(t);
   const { replica, batch, files } = await deliveryFixture(t);
   const { s, rep, p } = replica;
   const { sync } = rep;
@@ -1466,6 +1518,7 @@ test("flight receiver groups fresh publications, learns only missing sources and
 });
 
 test("flight receiver isolates bad members, interrupted writes and conflicting replacements", async (t) => {
+  distrustPeer(t);
   const { replica, batch, files } = await deliveryFixture(t, 4);
   const { s, rep } = replica,
     { sync } = rep;
@@ -1559,6 +1612,7 @@ test("receiver leaves a recoverable intent if a group loses its receipt transact
 });
 
 test("receiver checks local numerical identity and ownership through publication", async (t) => {
+  distrustPeer(t);
   const { replica, batch, files } = await deliveryFixture(t, 4);
   const { s, rep } = replica,
     { sync } = rep;
@@ -2340,4 +2394,56 @@ test("without stored files to pass on every pinned source is repacked as before"
     p.stored.doubted.clear();
   }
   assert.equal(stream(p).stored_sources, 0);
+});
+
+import { digest_block_sources } from "@fracto/sdk/terrain/BrowserMesh.js";
+
+test("the browser takes the first look at a source and the server records its digest", async t => {
+  const p = await square(t, 12), user = "lab:look";
+  const pin = await p.blocks.claim(user, {request_id:"reference", build:BULK_BUILD});
+  clearInterval(p.timer);
+  const reference = readGroup(await p.blocks.sources(user, {...pin, cursor:0}));
+  p.blocks.release(p.blocks.blocks.get(pin.id));
+
+  const q = await square(t, 12);
+  storeFiles(q);
+  q.sync.read_tile = () => { throw Error("the server read a tile"); };
+  const offer = await q.blocks.claim(user, {request_id:"look", build:BULK_BUILD});
+  clearInterval(q.timer);
+  const ask = async body => readGroup(await q.blocks.sources(user, {...offer, cursor:0, ...body}));
+  await assert.rejects(ask({digests:[[gridCode(0,0), "a".repeat(64)]]}), /unexpected source digest/);
+  const first = await ask({digests:[]});
+  assert.equal(first.header.learn, true);
+  assert.equal(first.header.sources.length, reference.header.sources.length);
+  assert.equal(readGroup(await q.blocks.sources(user, {...offer, cursor:0, digests:[]})).header.learn, true, "a lost reply can be asked for again");
+  const digests = await digest_block_sources(
+    first.header.sources.map((code, i) => [code, first.parts[i]]), offer.source_generation);
+  await assert.rejects(ask({digests:[[digests[0][0], "short"]]}), /invalid source digest/);
+  const page = await ask({digests, cache:digests});
+  assert.equal(page.header.learn, undefined);
+  assert.deepEqual(page.header.sources.toSorted(), reference.header.sources.toSorted());
+  assert.deepEqual(pageMetadata(page.header), pageMetadata(reference.header));
+  assert.ok(page.parts.every(part => !part.length), "nothing is sent twice");
+  assert.equal(stream(q).learned_sources, digests.length);
+  const payload = await blockPayload(q, offer, user);
+  for (const r of payload.results) r.triangles = 131072;
+  assert.equal(q.blocks.results(user, payload.wire()).accepted, "1".repeat(12));
+  await drainBlocks(q);
+  assert.equal(q.active.created, 12);
+});
+
+test("a source the browser cannot read is read by the server, which records the gap", async t => {
+  const p = await square(t, 12), user = "lab:look", bad = gridCode(0, 0);
+  const read = p.sync.read_tile;
+  storeFiles(p, (code, data) => code === bad ? gzipSync("[1, 2") : data);
+  p.sync.read_tile = code => { if (code === bad) JSON.parse("[1, 2"); return read(code); };
+  const offer = await p.blocks.claim(user, {request_id:"bad", build:BULK_BUILD});
+  clearInterval(p.timer);
+  const first = readGroup(await p.blocks.sources(user, {...offer, cursor:0, digests:[]}));
+  const digests = await digest_block_sources(
+    first.header.sources.map((code, i) => [code, first.parts[i]]), offer.source_generation);
+  assert.deepEqual(digests.filter(([, sha]) => !sha), [[bad, null]]);
+  const {header} = readGroup(await p.blocks.sources(user, {...offer, cursor:0, digests}));
+  assert.equal(header.gap.source_code, bad);
+  assert.equal(header.gap.diagnostic, "source_malformed");
 });

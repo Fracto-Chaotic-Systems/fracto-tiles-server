@@ -30,6 +30,7 @@ import { durable_replace } from "@fracto/sdk/terrain/DurableFile.js";
 import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Profile.js";
 import {
   validate_mesh_envelope,
+  accept_peer_mesh,
   validate_window_mesh,
 } from "@fracto/sdk/terrain/Validation.js";
 import {
@@ -344,6 +345,14 @@ export class MeshFileSync {
         throw fail("mesh_source_mismatch");
       if (expected.short_code !== code || expected.status !== "ready")
         throw fail("mesh_source_mismatch");
+      if (
+        flightPeer &&
+        validation !== undefined &&
+        this.store.v3 &&
+        this.store.operator &&
+        process.env.FRACTO_MESH_TRUST_PEER !== "false"
+      )
+        return accept_peer_mesh(data, code, this.store, expected);
       return validate_window_mesh(data, code, this.store, {
         record: expected,
         read_tile: this.read_tile,
