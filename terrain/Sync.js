@@ -1,3 +1,4 @@
+import { REPLICA_TYPE, encodeReplica, decodeReplica } from "@fracto/sdk/terrain/ReplicaFrames.js";
 import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
 import {
   WINDOW_SYNC_VERSION,
@@ -274,7 +275,7 @@ export class MeshFileSync {
   async filename(code, create = false) {
     return (await this.destination(code, create)).filename;
   }
-  async destination(code, create = false) {
+  async destination(code, create = false, directories) {
     let relative;
     try {
       relative = mesh_relative_path(code, this.store.layout);
@@ -282,17 +283,25 @@ export class MeshFileSync {
       throw fail("invalid_mesh_code", 400);
     }
     const root = path.resolve(this.store.root);
-    if ((await fs.lstat(root)).isSymbolicLink()) throw fail("unsafe_mesh_path");
-    let directory = root;
-    for (const part of relative.split("/").slice(0, -1)) {
-      directory = path.join(directory, part);
-      if (create)
-        await fs.mkdir(directory).catch((e) => {
+    // Share only concurrent checks from this group, never across requests.
+    const ensure = async (dir, make) => {
+      if (make)
+        await fs.mkdir(dir).catch((e) => {
           if (e.code !== "EEXIST") throw e;
         });
-      const stat = await fs.lstat(directory);
+      const stat = await fs.lstat(dir);
       if (!stat.isDirectory() || stat.isSymbolicLink())
         throw fail("unsafe_mesh_path");
+    };
+    let directory = root;
+    for (const part of ["", ...relative.split("/").slice(0, -1)]) {
+      if (part) directory = path.join(directory, part);
+      let check = directories?.get(directory);
+      if (!check) {
+        check = ensure(directory, !!part && create);
+        directories?.set(directory, check);
+      }
+      await check;
     }
     const filename = path.join(root, relative);
     try {
@@ -517,6 +526,9 @@ export function create_mesh_file_sync_router(options) {
       policy.checkReceive(body.peer);
       return replication.receive(body, write, probe);
     };
+    router.post("/replication/receive", express.raw({
+      type: REPLICA_TYPE, limit: "17mb", inflate: false,
+    }));
     const actions = {
       status: ({ peer }) => policy.status(peer),
       save: (body) => policy.save(body),
@@ -531,7 +543,14 @@ export function create_mesh_file_sync_router(options) {
     for (const [name, fn] of Object.entries(actions)) {
       router.post(
         "/replication/" + name,
-        safe(async (req, res) => res.json(await fn(req.body ?? {}))),
+        safe(async (req, res) => {
+          const body = name === "receive" && Buffer.isBuffer(req.body)
+            ? decodeReplica(req.body) : req.body ?? {};
+          const result = await fn(body);
+          if (name === "read" && body.binary === true && store.v3 && store.operator)
+            return res.type(REPLICA_TYPE).send(encodeReplica(result));
+          return res.json(result);
+        }),
       );
     }
   }

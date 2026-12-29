@@ -408,7 +408,8 @@ export class Production {
       this.complete(l, "failed", { reason: "attempts_exhausted", diagnostic });
     else
       this.run(
-        "UPDATE production_tiles SET state='pending',token=NULL,principal=NULL,result=NULL WHERE job=? AND idx=?",
+        "UPDATE production_tiles SET state='pending',attempts=attempts+?,token=NULL,principal=NULL,result=NULL WHERE job=? AND idx=?",
+        l.block?.bulk ? 1 : 0,
         l.job.id,
         l.row.idx,
       );
@@ -426,8 +427,9 @@ export class Production {
     try {
       for (const { l, state, result } of rows) {
         this.run(
-          "UPDATE production_tiles SET state=?,result=?,token=?,principal=? WHERE job=? AND idx=?",
+          "UPDATE production_tiles SET state=?,attempts=attempts+?,result=?,token=?,principal=? WHERE job=? AND idx=?",
           state,
+          l.block?.bulk ? 1 : 0,
           JSON.stringify(result),
           l.token,
           l.user,
@@ -573,7 +575,7 @@ export class Production {
       },
     );
   }
-  async prepareWindow(l) {
+  windowReader() {
     const index = this.store.window_index;
     if (this.readerIndex !== index) {
       this.readerIndex = index;
@@ -587,19 +589,23 @@ export class Production {
             .time("source_ms", () => this.sync.read_tile(code)),
         shared: this.store.v3,
         ...(this.store.operator && this.store.v3 && {
+          concurrency: 12,
           capacity: 64 * cacheScale,
           cache_bytes: 128 * 1024 ** 2 * cacheScale,
         }),
         retain_json: !this.store.v3 || this.store.operator,
         expected_digest: this.store.v3
-          ? index.observe ?? ((code) => index.digest(code))
+          ? (this.store.operator && index.bulk ? index.bulk : index.observe) ?? ((code) => index.digest(code))
           : undefined,
         on_cache: (event, code) =>
           this.metrics.stream(code.length, "source").count(event),
       });
     }
+    return this.readWindow;
+  }
+  async prepareWindow(l) {
     const started = performance.now();
-    l.window = await l.telemetry.run(() => this.readWindow(l.row.code));
+    l.window = await l.telemetry.run(() => this.windowReader()(l.row.code));
     l.metrics.record("window_ms", performance.now() - started);
     l.metadata = l.window.metadata;
     l.sha = l.metadata.source_sha256;
@@ -610,6 +616,8 @@ export class Production {
       reason: "lease_prepared",
       bytes: l.json?.length ?? 0,
     });
+    // The strip builder consumes the lease metadata directly.
+    if (l.block?.bulk) return { token: l.token };
     return {
       token: l.token,
       ...(l.pipeline && { pipeline: true }),
@@ -635,20 +643,21 @@ export class Production {
     )
       return commit();
     return this.store.stage(async () => {
-      const { filename, exists } = await this.sync.destination(
-        l.row.code,
-        true,
-      );
+      const group = l.stageGroup;
+      const { filename, exists } = await l.metrics.time("destination_ms", () =>
+        this.sync.destination(l.row.code, true, group?.directories));
+
       if (exists) reject("unindexed mesh exists");
-      await l.metrics.time("capacity_ms", () =>
-        this.sync.capacity(this.store.root, bytes.length),
-      );
+      const reserve = () => l.metrics.time("capacity_ms", () =>
+        this.sync.capacity(this.store.root, group?.size ?? bytes.length));
+      if (group) await (group.capacity ??= reserve());
+      else await reserve();
       const staged = await l.metrics.time("stage_ms", () =>
         stage_file(filename, bytes),
       );
       try {
         return await l.metrics.time("publication_ms", () =>
-          commit({ staged, filename, sha256: result.sha256 }),
+          commit({ staged, filename, sha256: result.sha256, bulk: !!group }),
         );
       } finally {
         await staged.discard();
@@ -674,7 +683,10 @@ export class Production {
         if (this.publications === group) this.publications = null;
         // Bytes are already allocated. Check remaining reserve once per group.
         await this.sync.capacity(this.store.root, 0);
-        const results = await publish_group(this.store.journal, group.actions);
+        l.metrics.count("publish_groups");
+        l.metrics.count("publish_files", 0, group.actions.length);
+        const results = await l.metrics.time("group_commit_ms", () =>
+          publish_group(this.store.journal, group.actions, l.metrics));
         this.completeGroup(group.completed);
         return results;
       });
@@ -844,7 +856,9 @@ export class Production {
       until: this.now() + this.leaseMs,
     };
     this.leases.set(token, l);
-    this.run(
+    // Bulk rows are already leased by the square reservation. Count attempts
+    // with the completion or retry write instead of a transaction per centre.
+    if (!l.block?.bulk) this.run(
       "UPDATE production_tiles SET state='leased',attempts=attempts+1 WHERE job=? AND idx=?",
       j.id,
       row.idx,
@@ -1104,7 +1118,9 @@ export class Production {
               () => {
                 this.check(token, user);
                 if (!this.eligible(l.row.code)) reject("mesh changed");
-                this.run(
+                // Bulk leases are recoverable from inventory and the pending row.
+                // completeGroup persists the result once for the full group.
+                if (!l.stageGroup) this.run(
                   "UPDATE production_tiles SET token=?,principal=?,result=? WHERE job=? AND idx=?",
                   token,
                   user,

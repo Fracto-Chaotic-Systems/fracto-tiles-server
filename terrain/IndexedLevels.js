@@ -42,6 +42,33 @@ export function withIndexedLevels(store, base, levels) {
   let table;
   const pins = () => table ??= new SqliteCollection(store.journal.db, "operator-pins");
   const indexed = code => levels.has(code.length);
+  // Coalesce first observations from concurrent page reads into one SQLite write.
+  let pending = [];
+  function flush() {
+    const rows = pending;
+    pending = [];
+    const db = store.journal.db;
+    try {
+      db.exec("SAVEPOINT production_pins");
+      try {
+        for (const row of rows) {
+          const prior = pins().get(row.code);
+          row.value = prior ?? row.sha;
+          if (!prior) pins().set(row.code, row.sha);
+        }
+        db.exec("RELEASE production_pins");
+      } catch (error) {
+        db.exec("ROLLBACK TO production_pins; RELEASE production_pins");
+        throw error;
+      }
+      for (const row of rows) {
+        remember(row.code, row.value);
+        row.resolve(row.value);
+      }
+    } catch (error) {
+      for (const row of rows) row.reject(error);
+    }
+  }
   function digest(code) {
     if (!indexed(code)) return;
     if (cache.has(code)) return cache.get(code);
@@ -60,6 +87,16 @@ export function withIndexedLevels(store, base, levels) {
       for (const {columns} of levels.values())
         for (const {tiles} of columns)
           for (const tile of tiles) yield tile.short_code;
+    },
+    bulk(code, sha) {
+      const prior = digest(code);
+      if (prior) return prior;
+      if (!levels.get(code.length)?.has(code) || !/^[a-f0-9]{64}$/.test(sha))
+        throw Error("Invalid indexed source");
+      return new Promise((resolve, reject) => {
+        if (!pending.length) setImmediate(flush);
+        pending.push({code, sha, resolve, reject});
+      });
     },
     observe(code, sha) {
       const prior = digest(code);

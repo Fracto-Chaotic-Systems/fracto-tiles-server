@@ -1,7 +1,9 @@
+import { tone_layout_v3 } from "@fracto/sdk/terrain/Window.js";
 import { randomUUID } from "node:crypto";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import {
+  BULK_BUILD, BULK_CENTRES, BULK_SOURCES,
   frame,
   unframe,
   dictionary,
@@ -16,6 +18,22 @@ const packed = new WeakMap();
 async function source(sample) {
   if (!packed.has(sample)) packed.set(sample, zip(sample.json, { level: 1 }));
   return packed.get(sample);
+}
+// Preserve the reservation order and prepare each physical dependency once.
+export function planStrip(rows, index, estimate = 0) {
+  const sources = new Set();
+  let count = 0;
+  for (const {code} of rows) {
+    const next = new Set([code]);
+    for (const slot of tone_layout_v3(code).slots)
+      if (slot && index.has(slot.short_code)) next.add(slot.short_code);
+    for (const c of sources) next.delete(c);
+    const size = sources.size + next.size;
+    if (count && (size > BULK_SOURCES || size * estimate > PAGE)) break;
+    for (const c of next) sources.add(c);
+    if (++count === BULK_CENTRES) break;
+  }
+  return {count, sources};
 }
 const keyOK = (v) => typeof v === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(v);
 const active = (b) => !b.closed;
@@ -109,7 +127,8 @@ export class BlockProduction {
         this.p.leases.delete(l.token);
         l.telemetry.end("canceled");
         this.p.run(
-          "UPDATE production_tiles SET state='pending',attempts=MAX(0,attempts-1) WHERE job=? AND idx=? AND state='leased' AND token IS NULL",
+          "UPDATE production_tiles SET state='pending',attempts=MAX(0,attempts-?) WHERE job=? AND idx=? AND state='leased' AND token IS NULL",
+          b.bulk ? 0 : 1,
           b.j.id,
           l.row.idx,
         );
@@ -117,6 +136,7 @@ export class BlockProduction {
     b.leases.clear();
     b.page = null;
     b.previous = null;
+    b.older = null;
     b.seen.clear();
     b.until = this.p.now() + 2 * this.p.leaseMs;
     this.p.browserClaims.wake(true);
@@ -196,7 +216,11 @@ export class BlockProduction {
       }
       mask[(row - y) * 25 + col - x] = 1;
     }
+    const bulk = build === BULK_BUILD && user.startsWith("lab:") &&
+      !strict && process.env.FRACTO_MESH_BLOCK_STRICT !== "1" &&
+      !this.publisher.strict.has(user);
     const offer = {
+      ...(bulk && {bulk: true}),
       id,
       generation,
       codes,
@@ -215,6 +239,7 @@ export class BlockProduction {
       generation,
       j,
       offer,
+      bulk,
       build,
       request: request_id,
       revision: p.store.levelPolicy?.state.revision,
@@ -243,7 +268,7 @@ export class BlockProduction {
       !Number.isInteger(offset) ||
       offset < 0 ||
       !Array.isArray(cache) ||
-      cache.length > 64 ||
+      cache.length > (b.bulk ? BULK_SOURCES : 64) ||
       cache.some((h) => !Array.isArray(h) || h.length !== 2)
     )
       reject("invalid source request", 400);
@@ -252,12 +277,12 @@ export class BlockProduction {
     if (
       cursor !== b.cursor &&
       cursor !== b.page?.cursor &&
-      cursor !== b.previous?.cursor
+      cursor !== b.previous?.cursor && cursor !== b.older?.cursor
     )
       reject("stale source cursor");
     if (
       cursor !== b.page?.cursor &&
-      [...b.leases.values()].filter((l) => !l.accepted).length >= 48
+      [...b.leases.values()].filter((l) => !l.accepted).length >= (b.bulk ? 96 : 48)
     )
       reject("flush results", 429);
     b.reading = true;
@@ -276,11 +301,26 @@ export class BlockProduction {
             }
             this.get(id, user, generation);
           }
+          let centres = 6;
+          if (b.bulk) {
+            const strip = planStrip(b.todo, p.store.window_index, b.estimate);
+            centres = strip.count;
+            const reader = p.windowReader();
+            // Claim handles missing sources in order and logs the first gap.
+            b.metrics.count("bulk_dependencies", 0, strip.sources.size);
+            const loaded = await b.metrics.time("bulk_prefetch_ms", () =>
+              Promise.allSettled([...strip.sources].map(code => reader.sample(code))));
+            for (const item of loaded)
+              if (item.status === "rejected" && ["ENOSPC", "EIO", "EROFS"].includes(item.reason?.code))
+                throw item.reason;
+            this.get(id, user, generation);
+            b.older = b.previous;
+          }
           b.previous = b.page;
           const descriptors = [],
             tiles = (tilesForPage = new Map());
           b.page = null;
-          for (let n = 0; n < 6 && b.todo.length && !b.gap; n++) {
+          for (let n = 0; n < centres && b.todo.length && !b.gap; n++) {
             const reserved = b.todo.shift();
             const row = p.db
               .prepare("SELECT * FROM production_tiles WHERE job=? AND idx=?")
@@ -314,8 +354,9 @@ export class BlockProduction {
             descriptors.push(l.metadata);
             for (const [code, s] of l.window.tiles) tiles.set(code, s);
             l.window = { metadata: l.metadata };
-            if (tiles.size >= 40) break;
+            if (!b.bulk && tiles.size >= 40) break;
           }
+          if (b.bulk) b.metrics.count("bulk_centres", 0, descriptors.length);
           const dict = dictionary(descriptors);
           const page = {
             ...dict,
@@ -328,11 +369,20 @@ export class BlockProduction {
           b.page = page;
           b.metrics.count("block_source_pages");
         }
-        const page = cursor === b.page?.cursor ? b.page : b.previous;
+        const page = [b.page, b.previous, b.older].find(page => page?.cursor === cursor);
         if (offset > page.sources.length) reject("invalid offset", 400);
         const known = new Map(cache),
           parts = [];
         let size = 0;
+        if (b.bulk && tilesForPage) {
+          const missing = page.sources.filter(([code, sha]) => known.get(code) !== sha);
+          // Parallel compression uses the shared native worker pool. Reuse
+          // identical packed samples on adjacent pages and across clients.
+          const packed = await b.metrics.time("bulk_pack_ms", () =>
+            Promise.all(missing.map(([code]) => source(tilesForPage.get(code)))));
+          if (packed.length)
+            b.estimate = packed.reduce((n, data) => n + data.length, 0) / packed.length;
+        }
         for (let i = offset; i < page.sources.length; i++) {
           const [code, sha] = page.sources[i];
           let data = Buffer.alloc(0);

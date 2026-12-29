@@ -440,3 +440,7 @@ incomplete trace boundaries remain explicit. See root ADR-0019/runtime docs.
 ## Operator mesh blocks
 
 BlockProduction.js reserves eligible squares for operator tabs and materializes short strips on demand. BlockPublisher.js limits queued bytes and concurrency, samples numerical comparisons and feeds the existing publication and replication path. Production status reports block credits, queue age and performance streams. FRACTO_MESH_BLOCKS=0 disables claims and FRACTO_MESH_BLOCK_STRICT=1 forces full comparison.
+
+## T1–T4 operator mesh production
+
+For v3 operator blocks, only a lab principal with the negotiated v3-blocks-2 offer can submit trusted geometry. The owner uses the lease window and worker counts, skips producer-side decoding and sampling, and batches storage work. Set FRACTO_MESH_BLOCK_STRICT=1 for full comparisons. A bad lab result may be stored and replicated. The durable outbox can reuse compressed bytes from a bounded recent-file cache.

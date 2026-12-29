@@ -37,9 +37,18 @@ export class BlockPublisher {
     const size = jobs.reduce((n, j) => n + j.bytes.length, 0);
     if (this.credits() < size || this.oldest.size + jobs.length > 128)
       return false;
+    const group = { size, directories: new Map() };
     this.bytes += size;
     for (const j of jobs) {
       const { b, l, entry } = j;
+      if (b.bulk) l.stageGroup = group;
+      if (b.bulk && Number.isSafeInteger(entry.sourceWait) && entry.sourceWait >= 0 &&
+          entry.sourceWait <= 600000)
+        b.metrics.record("browser_page_idle_ms", entry.sourceWait);
+      if (b.bulk && Number.isSafeInteger(entry.triangles) &&
+          entry.triangles > 0 && entry.triangles <= 131072 &&
+          j.bytes.length >= 18 && j.bytes[0] === 31 && j.bytes[1] === 139)
+        l.triangles = entry.triangles;
       b.pending++;
       l.accepted = entry.sha;
       l.until = Infinity;
@@ -98,6 +107,20 @@ export class BlockPublisher {
   async verify(p, l, bytes) {
     const b = l.block,
       code = l.row.code;
+    // Only the negotiated operator lab path trusts the worker's compact mesh.
+    // The receipt and dependency identity come from the lease, not the client.
+    if (b.bulk && l.triangles && !b.strict && !this.strict.has(b.user) &&
+        process.env.FRACTO_MESH_BLOCK_STRICT !== "1") {
+      l.metrics.count("trusted_results");
+      return {
+        compressed: bytes,
+        raw_bytes: bytes.readUInt32LE(bytes.length - 4),
+        vertex_count: 66049, triangle_count: l.triangles,
+        source_sha256: l.metadata.source_sha256,
+        window_sha256: l.metadata.window_sha256,
+        neighbor_mask: l.metadata.neighbor_mask,
+      };
+    }
     // Check at least one centre per square, even for a new tab on a small level.
     // Other submissions share the first check before using structural validation.
     const check = async () => {

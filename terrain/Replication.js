@@ -84,7 +84,9 @@ export class MeshReplication {
     }
     const batch = this.queue.claim(peer);
     const production = this.production;
-    if (batch.more && production?.active && !production.active.paused) {
+    const cached = this.store.recentMeshes;
+    const warm = cached && batch.records.some(r => cached.get(r.short_code, r.sha256));
+    if (batch.more && !warm && production?.active && !production.active.paused) {
       const metrics = this.store.productionMetrics;
       const interval = metrics?.catchupInterval?.(batch.records.length);
       if (interval) {
@@ -95,38 +97,45 @@ export class MeshReplication {
       }
     }
     this.flight?.check(identity, batch.records, true);
-    return { ...batch, identity };
+    return { ...batch, identity, ...(this.store.operator && this.store.v3 && { binaryAvailable: true }) };
   }
-  async read({ peer, lease, records }) {
+  async read({ peer, lease, records, binary }) {
     check(records, false, this.sync.protocol_version, this.store);
     this.flight?.check({ flight: this.flight.binding }, records, true);
+    const fast = this.store.v3 && this.store.operator;
+    const metrics = fast ? this.store.productionMetrics?.stream(records[0].short_code.length, "replica") : null;
+    const started = performance.now();
     const files = [];
-    for (const record of records) {
+    const read = async record => {
       const code = record.short_code;
-      if (
-        !this.queue.owns(peer, lease, record) ||
-        !same_window(record, this.store.inventory.get(code))
-      )
-        throw fail("mesh_snapshot_changed");
-      // Leave unreadable items for retry without starving other valid tiles.
-      if (!this.store.is_validated(code, record.sha256)) continue;
-      let bytes;
-      try {
-        bytes = await this.sync.read_bytes(await this.sync.filename(code));
-      } catch {
-        continue;
+      const current = () => this.queue.owns(peer, lease, record) &&
+        same_window(record, this.store.inventory.get(code));
+      if (!current()) throw fail("mesh_snapshot_changed");
+      if (!this.store.is_validated(code, record.sha256)) return;
+      let bytes = fast && this.store.recentMeshes?.get(code, record.sha256);
+      if (bytes) metrics?.count("replica_hot");
+      else {
+        if (metrics) metrics.count("replica_disk");
+        try {
+          bytes = await this.sync.read_bytes(await this.sync.filename(code));
+        } catch { return; }
+        if (digest(bytes) !== record.sha256 || !current() ||
+            !this.store.is_validated(code, record.sha256)) return;
       }
-      if (
-        bytes.length !== record.bytes ||
-        digest(bytes) !== record.sha256 ||
-        !this.store.is_validated(code, record.sha256)
-      )
-        continue;
-      files.push({
+      if (bytes.length !== record.bytes) return;
+      return {
         record,
-        data: bytes.toString("base64"),
+        data: fast && binary === true ? bytes : bytes.toString("base64"),
         validation: mesh_validation_receipt(code, record, this.sync.identity()),
-      });
+      };
+    };
+    // Bound concurrent fallback opens even for a full backlog lease.
+    const width = fast ? 8 : 1;
+    for (let i = 0; i < records.length; i += width)
+      files.push(...(await Promise.all(records.slice(i, i + width).map(read))).filter(Boolean));
+    if (metrics) {
+      metrics.record("replica_read_ms", performance.now() - started);
+      if (binary === true) metrics.count("replica_binary", 0, files.length);
     }
     return { files };
   }
@@ -200,8 +209,8 @@ export class MeshReplication {
   async prepareFile({ record, data, validation }, flightPeer = false) {
     const code = record.short_code;
     if (
-      typeof data !== "string" ||
-      data.length !== Math.ceil(record.bytes / 3) * 4 ||
+      (!Buffer.isBuffer(data) && (typeof data !== "string" ||
+        data.length !== Math.ceil(record.bytes / 3) * 4)) ||
       ((this.flight || !this.store.inventory.windowed) &&
         !matches_peer_validation(
           validation,
@@ -211,10 +220,10 @@ export class MeshReplication {
         ))
     )
       throw fail("invalid_mesh_file", 422);
-    const bytes = Buffer.from(data, "base64");
+    const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data, "base64");
     if (
       bytes.length !== record.bytes ||
-      bytes.toString("base64") !== data ||
+      (!Buffer.isBuffer(data) && bytes.toString("base64") !== data) ||
       (!this.store.inventory.windowed && digest(bytes) !== record.sha256)
     )
       throw fail("mesh_checksum_mismatch", 422);
@@ -335,6 +344,6 @@ export class MeshReplication {
       results.push({ code: r.short_code, sha256: r.sha256, status });
       await yieldTurn();
     }
-    return { results };
+    return { results, ...(!write && !probe && this.store.v3 && this.store.operator && {binary: true}) };
   }
 }

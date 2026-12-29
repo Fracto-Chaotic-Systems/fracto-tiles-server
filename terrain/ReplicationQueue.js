@@ -11,9 +11,34 @@ import {
 
 // Connection-local triggers put the outbox entry in the same commit as the
 // durable validation receipt. Offline peers never participate in that commit.
+// A lossless fallback is always available in the durable outbox.
+export class RecentMeshes {
+  entries = new Map();
+  size = 0;
+  constructor(limit = 64 * 1024 ** 2) { this.limit = limit; }
+  drop(code) {
+    const old = this.entries.get(code);
+    if (old) this.size -= old.bytes.length;
+    this.entries.delete(code);
+  }
+  put(code, sha, bytes) {
+    this.drop(code);
+    if (bytes.length > this.limit) return;
+    this.entries.set(code, {sha, bytes});
+    this.size += bytes.length;
+    while (this.size > this.limit || this.entries.size > 512)
+      this.drop(this.entries.keys().next().value);
+  }
+  get(code, sha) {
+    const item = this.entries.get(code);
+    return item?.sha === sha ? item.bytes : undefined;
+  }
+}
+
 export class ReplicationQueue {
   constructor(store, peers, now = Date.now, defaults, flight) {
     this.flight = flight;
+    if (store.v3 && flight) store.recentMeshes = new RecentMeshes();
     this.store = store;
     this.db = store.journal.db;
     this.ns = store.inventory.namespace;
@@ -122,6 +147,16 @@ export class ReplicationQueue {
       )
       .all(peer, this.ns, now, settings.maxLevel ?? 34, settings.batch + 1);
     if (!rows.length) return { records };
+    // Keep at least a quarter of each lease for the oldest outstanding copies.
+    const hot = this.store.operator && this.store.recentMeshes;
+    if (hot && hot.entries.size && rows.length > settings.batch) {
+      const fresh = this.db.prepare(
+        "SELECT code,sha FROM mesh_outbox WHERE peer=? AND ns=? AND state='pending' AND due<=? AND length(code)<=? ORDER BY due DESC,code DESC LIMIT ?"
+      ).all(peer, this.ns, now, settings.maxLevel ?? 34, settings.batch);
+      const selected = new Set(rows.map(r => r.code));
+      rows.splice(Math.ceil(settings.batch / 4), 0, ...fresh.filter(r =>
+        !selected.has(r.code) && hot.get(r.code, r.sha)));
+    }
     const update = this.db.prepare(
       `UPDATE mesh_outbox SET state=?,lease=?,due=?,attempts=attempts+1,updated=? WHERE peer=? AND ns=? AND code=?`,
     );
@@ -176,7 +211,8 @@ export class ReplicationQueue {
         .get(lease, peer, this.ns, record.short_code, record.sha256, this.now())
     );
   }
-  finish({ peer, lease, results }) {
+  finish({ peer, lease, results, timings }) {
+    const start = performance.now();
     this.check(peer);
     if (
       typeof lease !== "string" ||
@@ -233,6 +269,15 @@ export class ReplicationQueue {
     } catch (e) {
       this.db.exec("ROLLBACK");
       throw e;
+    }
+    for (const r of accepted)
+      if (r.status === "stored" || r.status === "duplicate")
+        this.store.recentMeshes?.drop(r.code);
+    if (accepted.length && timings && this.store.v3 && this.store.operator) {
+      const metrics = this.store.productionMetrics?.stream(accepted[0].code.length, "replica");
+      for (const stage of ["replica_offer_ms", "replica_transfer_ms", "replica_batch_ms"])
+        metrics?.record(stage, timings[stage]);
+      metrics?.record("replica_finish_ms", performance.now() - start);
     }
     return { count: accepted.length };
   }

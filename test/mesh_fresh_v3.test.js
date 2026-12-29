@@ -2110,3 +2110,115 @@ test("block dense square reserves 625 centres without loading numerical windows"
     }),
   );
 });
+
+
+import { BULK_BUILD } from "@fracto/sdk/terrain/BlockFrames.js";
+import { encodeReplica, decodeReplica } from "@fracto/sdk/terrain/ReplicaFrames.js";
+import { RecentMeshes } from "../terrain/ReplicationQueue.js";
+
+test("T1-T4 lab strips reuse inputs, trust worker counts, group writes and replicate hot and cold bytes", async t => {
+  const codes = Array.from({length: 12}, (_,i) => gridCode(i,0));
+  const cleanup = [];
+  t.after(async () => {
+    for (const fn of cleanup.reverse()) await fn();
+  });
+  const {owner, replica} = await prepareDelivery({after:fn=>cleanup.push(fn)}, codes, true);
+  const {p, rep, peer, s} = owner;
+  const user = "lab:operator";
+  const offer = await p.blocks.claim(user, {request_id:"bulk",build:BULK_BUILD});
+  clearInterval(p.timer);
+  assert.equal(offer.bulk, true);
+  const payload = await blockPayload(p, offer, user);
+  assert.equal(payload.data.length, codes.length);
+  for (const r of payload.results) r.triangles = 131072;
+  payload.results[0].sourceWait = 42;
+  const ack = p.blocks.results(user, payload.wire());
+  assert.equal(ack.accepted,"1".repeat(codes.length));
+  await drainBlocks(p);
+  assert.equal(p.active.created,codes.length);
+  assert.equal(p.db.prepare("SELECT SUM(attempts) AS n FROM production_tiles WHERE job=?").get(p.active.id).n,codes.length);
+  assert.equal(s.journal.pending.size,0);
+  const metrics = p.metrics.snapshot().streams.find(x => x.worker==="browser");
+  assert.equal(metrics.bulk_dependencies, codes.length);
+  assert.equal(metrics.bulk_centres, codes.length);
+  assert.equal(metrics.trusted_results,codes.length);
+  assert.equal(metrics.block_verified,0);
+  assert.equal(metrics.publish_files,codes.length);
+  assert.ok(metrics.publish_groups < codes.length);
+  assert.equal(metrics.timings.browser_page_idle_ms.median,42);
+  for(const name of ["bulk_prefetch_ms","bulk_pack_ms","destination_ms","group_commit_ms","group_directory_ms"])
+    assert.ok(metrics.timings[name]?.n, name);
+  const batch = rep.claim({peer});
+  assert.equal(batch.binaryAvailable,true);
+  assert.equal(batch.records.length,codes.length);
+  assert.equal(s.recentMeshes.entries.size, codes.length);
+  s.recentMeshes.drop(batch.records[0].short_code);
+  const reads = t.mock.method(rep.sync, "read_bytes");
+  const body = await rep.read({...batch,peer,binary:true});
+  assert.equal(reads.mock.callCount(),1);
+  const wire = encodeReplica(body);
+  assert.throws(()=>decodeReplica(wire.subarray(0,-1)));
+  const {files} = decodeReplica(wire);
+  assert.ok(files.every(f=>Buffer.isBuffer(f.data)));
+  const results = [];
+  for (let i=0;i<files.length;i+=8) {
+    const packet = decodeReplica(encodeReplica({identity:batch.identity,files:files.slice(i,i+8)}));
+    results.push(...(await replica.rep.receive(packet,true)).results);
+  }
+  assert.ok(results.every(r=>r.status==="stored"));
+  rep.queue.finish({peer,lease:batch.lease,results,timings:{replica_offer_ms:3,replica_transfer_ms:15,replica_batch_ms:20}});
+  assert.equal(s.recentMeshes.size,0);
+  for (const r of results) assert.ok(replica.s.is_validated(r.code,r.sha256));
+  const lane = p.metrics.snapshot().streams.find(x=>x.worker==="replica");
+  assert.equal(lane.replica_hot,11);
+  assert.equal(lane.replica_disk,1);
+  assert.equal(lane.replica_binary,12);
+  assert.equal(lane.timings.replica_transfer_ms.median,15);
+  assert.equal(lane.timings.replica_finish_ms.n,1);
+});
+
+test("T1 prefetch handles a source gap and strict mode declines the lab shortcut", async t => {
+  const p = await square(t,12);
+  const user="lab:scope";
+  const strict = await p.blocks.claim(user,{request_id:"strict",strict:true,build:BULK_BUILD});
+  clearInterval(p.timer);
+  assert.equal(strict.bulk,undefined);
+  p.blocks.release(p.blocks.blocks.get(strict.id));
+  const bad=gridCode(0,0), read=p.sync.read_tile;
+  p.sync.read_tile=c=>c===bad?null:read(c);
+  const offer=await p.blocks.claim(user,{request_id:"fast",build:BULK_BUILD});
+  const {header}=readGroup(await p.blocks.sources(user,{...offer,cursor:0}));
+  assert.equal(header.gap.source_code,bad);
+});
+
+test("T4 recently committed bytes are bounded and keyed to exact file content",()=>{
+  const cache=new RecentMeshes(4);
+  cache.put("a","aa",Buffer.alloc(3));
+  cache.put("b","bb",Buffer.alloc(2));
+  assert.equal(cache.get("a","aa"),undefined);
+  assert.equal(cache.get("b","wrong"),undefined);
+  assert.equal(cache.size,2);
+  cache.put("b","new",Buffer.alloc(6));
+  assert.equal(cache.size,0);
+});
+
+
+test("T1 dense strips share the 5x5 halo and replay both prefetched cursors", async t => {
+  const p = await square(t, 625);
+  const user = "lab:dense";
+  const offer = await p.blocks.claim(user, {request_id:"dense", build:BULK_BUILD});
+  clearInterval(p.timer);
+  const pages = [];
+  for (let cursor=0; cursor<3; cursor++) {
+    const {header} = readGroup(await p.blocks.sources(user,{...offer,cursor}));
+    assert.equal(header.centres.length,24);
+    assert.ok(header.sources.length <= 120);
+    assert.equal(new Set(header.sources.map(([code]) => code)).size,header.sources.length);
+    pages.push(header);
+  }
+  const {header,parts} = readGroup(await p.blocks.sources(user,{...offer,cursor:0, cache:pages[0].sources}));
+  assert.equal(p.db.prepare("SELECT SUM(attempts) AS n FROM production_tiles WHERE job=?").get(p.active.id).n,0);
+  assert.deepEqual(header.centres,pages[0].centres);
+  assert.ok(parts.every(part=>!part.length));
+  p.blocks.release(p.blocks.blocks.get(offer.id));
+});

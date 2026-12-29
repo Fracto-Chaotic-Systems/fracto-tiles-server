@@ -14,7 +14,8 @@ export const reject = (message, status = 409) => {
 // One inventory owner, distinct leased codes. Each writer waits for durable
 // intent before rename and durable observation before receipt. A failed file
 // leaves the barrier so the remaining writers can always finish.
-export async function publish_group(journal, actions) {
+export async function publish_group(journal, actions, metrics) {
+  const directories = new Map();
   let active = actions.length,
     waiting = [];
   function flush() {
@@ -22,7 +23,17 @@ export async function publish_group(journal, actions) {
     const batch = waiting;
     waiting = [];
     Promise.resolve()
-      .then(() => journal.append_many(batch.flatMap((b) => b.events)))
+      .then(async () => {
+        // All group members have renamed or exited before observation commit.
+        if (directories.size) {
+          const begin = performance.now();
+          const syncs = [...directories.values()];
+          directories.clear();
+          await Promise.all(syncs.map(sync => sync()));
+          metrics?.record("group_directory_ms", performance.now() - begin);
+        }
+        return journal.append_many(batch.flatMap((b) => b.events));
+      })
       .then(
         () => batch.forEach((b) => b.resolve()),
         (error) => batch.forEach((b) => b.reject(error)),
@@ -33,6 +44,7 @@ export async function publish_group(journal, actions) {
       waiting.push({ events, resolve, reject });
       flush();
     });
+  append.directories = directories;
   return Promise.allSettled(
     actions.map(async (action) => {
       try {
@@ -136,7 +148,7 @@ export async function publish(
       "mesh.publish",
       () =>
         fresh?.staged
-          ? fresh.staged.install(finalGuard)
+          ? fresh.staged.install(finalGuard, fresh.bulk ? append?.directories : undefined)
           : replica
             ? sync.publish_file(name, bytes, finalGuard, true)
             : durable_replace(name, bytes, finalGuard),
@@ -198,5 +210,7 @@ export async function publish(
   }
   if (store.inventory.get(code)?.sha256 !== sha) reject("readback failed");
   if (validated) await store.confirm_validation_file(code, sha);
+  if (fresh?.bulk && store.operator && validated)
+    store.recentMeshes?.put(code, sha, bytes);
   return sha;
 }
