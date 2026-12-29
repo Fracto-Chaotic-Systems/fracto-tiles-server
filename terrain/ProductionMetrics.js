@@ -43,6 +43,8 @@ class Series {
       block_source_pages: 0,
       block_sources: 0,
       block_repeat_sources: 0,
+      stored_sources: 0,
+      repacked_sources: 0,
       block_source_bytes: 0,
       block_groups: 0,
       block_result_bytes: 0,

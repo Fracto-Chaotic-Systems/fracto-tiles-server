@@ -49,6 +49,7 @@ function recordBrowserTimings(metrics, timings) {
 }
 
 import { BlockProduction } from "./BlockProduction.js";
+import { StoredSources } from "./StoredSources.js";
 export class Production {
   constructor(
     sync,
@@ -99,6 +100,10 @@ export class Production {
     this.browserPrefix = browserPrefix;
     this.targets = new MeshTargets(this, getLevel);
     this.blocks = new BlockProduction(this);
+    this.stored =
+      sync.read_tile_bytes && process.env.FRACTO_MESH_STORED_SOURCES !== "false"
+        ? new StoredSources((code) => sync.read_tile_bytes(code))
+        : null;
     this.store.once?.("closing", () => this.blocks.sweep(true));
     Object.assign(this, { now, leaseMs, localDelay });
     this.db.exec(`CREATE TABLE IF NOT EXISTS production_tiles(
@@ -605,7 +610,12 @@ export class Production {
   }
   async prepareWindow(l) {
     const started = performance.now();
-    l.window = await l.telemetry.run(() => this.windowReader()(l.row.code));
+    // A strip whose sources are all pinned and at hand needs their digests only.
+    const metadata =
+      l.block?.bulk && (await this.blocks.describe(l.block, l.row.code));
+    l.window = metadata
+      ? { metadata }
+      : await l.telemetry.run(() => this.windowReader()(l.row.code));
     l.metrics.record("window_ms", performance.now() - started);
     l.metadata = l.window.metadata;
     l.sha = l.metadata.source_sha256;

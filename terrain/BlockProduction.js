@@ -118,9 +118,47 @@ export class BlockProduction {
     if (!b) return [];
     return this.relinquish(b, Math.min(amount, Math.ceil(b.todo.length / 2)));
   }
+  // The identity of a centre when every source of its window is pinned and in
+  // the current strip, so that a missing or doubtful one takes the full path.
+  async describe(b, code) {
+    const { window_index } = this.p.store;
+    if (!this.p.stored || !b.strip) return null;
+    return this.p
+      .windowReader()
+      .describe(code, (c) => b.strip.has(c) && window_index.digest(c));
+  }
+  // What the browser gets for one source: the stored file if it is pinned and
+  // not in doubt, otherwise the checked numbers packed again.
+  async payload(b, code, sha, samples) {
+    const p = this.p;
+    if (
+      b.bulk &&
+      p.stored?.trusts(code) &&
+      p.store.window_index.digest(code) === sha
+    ) {
+      const data = await p.stored.load(code);
+      if (data && data.length <= PAGE) {
+        b.metrics.count("stored_sources");
+        return data;
+      }
+    }
+    const sample = samples?.get(code) ?? (await p.windowReader().sample(code));
+    if (sample.source_sha256 !== sha) reject("source changed");
+    if (b.bulk) b.metrics.count("repacked_sources");
+    return source(sample);
+  }
   release(b) {
     if (b.closed) return;
     b.closed = true;
+    // The browser left these unfinished, perhaps because a source did not match.
+    if (b.bulk && this.p.stored)
+      for (const l of b.leases.values())
+        if (!l.accepted && l.metadata.slots)
+          this.p.stored.doubt(
+            [l.metadata, ...l.metadata.slots]
+              .filter(Boolean)
+              .map((s) => s.short_code),
+          );
     this.relinquish(b, b.todo.length);
     for (const l of b.leases.values())
       if (!l.accepted && this.p.leases.has(l.token)) {
@@ -137,6 +175,7 @@ export class BlockProduction {
     b.page = null;
     b.previous = null;
     b.older = null;
+    b.strip = null;
     b.seen.clear();
     b.until = this.p.now() + 2 * this.p.leaseMs;
     this.p.browserClaims.wake(true);
@@ -308,8 +347,16 @@ export class BlockProduction {
             const reader = p.windowReader();
             // Claim handles missing sources in order and logs the first gap.
             b.metrics.count("bulk_dependencies", 0, strip.sources.size);
+            const held = new Map(cache), {window_index} = p.store;
+            b.strip = new Set();
             const loaded = await b.metrics.time("bulk_prefetch_ms", () =>
-              Promise.allSettled([...strip.sources].map(code => reader.sample(code))));
+              Promise.allSettled([...strip.sources].map(async code => {
+                const sha = window_index.digest?.(code);
+                const ready = sha && p.stored?.trusts(code) &&
+                  (held.get(code) === sha || (await p.stored.load(code)));
+                if (!ready) await reader.sample(code);
+                b.strip?.add(code);
+              })));
             for (const item of loaded)
               if (item.status === "rejected" && ["ENOSPC", "EIO", "EROFS"].includes(item.reason?.code))
                 throw item.reason;
@@ -352,7 +399,7 @@ export class BlockProduction {
             if (!l) reject("inactive centre");
             b.leases.set(row.code, l);
             descriptors.push(l.metadata);
-            for (const [code, s] of l.window.tiles) tiles.set(code, s);
+            for (const [code, s] of l.window.tiles ?? []) tiles.set(code, s);
             l.window = { metadata: l.metadata };
             if (!b.bulk && tiles.size >= 40) break;
           }
@@ -374,23 +421,21 @@ export class BlockProduction {
         const known = new Map(cache),
           parts = [];
         let size = 0;
+        const ready = new Map();
         if (b.bulk && tilesForPage) {
           const missing = page.sources.filter(([code, sha]) => known.get(code) !== sha);
-          // Parallel compression uses the shared native worker pool. Reuse
-          // identical packed samples on adjacent pages and across clients.
-          const packed = await b.metrics.time("bulk_pack_ms", () =>
-            Promise.all(missing.map(([code]) => source(tilesForPage.get(code)))));
-          if (packed.length)
-            b.estimate = packed.reduce((n, data) => n + data.length, 0) / packed.length;
+          await b.metrics.time("bulk_pack_ms", () =>
+            Promise.all(missing.map(async ([code, sha]) =>
+              ready.set(code, await this.payload(b, code, sha, tilesForPage)))));
+          if (ready.size)
+            b.estimate = [...ready.values()].reduce((n, data) => n + data.length, 0) / ready.size;
         }
         for (let i = offset; i < page.sources.length; i++) {
           const [code, sha] = page.sources[i];
           let data = Buffer.alloc(0);
           if (known.get(code) !== sha) {
-            const sample =
-              tilesForPage?.get(code) ?? (await p.readWindow.sample(code));
-            if (sample.source_sha256 !== sha) reject("source changed");
-            data = await source(sample);
+            data = ready.get(code) ??
+              (await this.payload(b, code, sha, tilesForPage));
             if (data.length > PAGE) reject("oversized source", 413);
             if (size + data.length > PAGE) break;
             size += data.length;

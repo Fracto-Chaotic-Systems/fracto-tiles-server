@@ -127,6 +127,11 @@ const production =
               FractoTileCache.release_tile(code);
             }
           },
+          read_tile_bytes: (code) =>
+            FractoTileCache.get_tile_bytes(
+              code,
+              production.metrics.stream(code.length, "source").record,
+            ),
         }),
         {
            getLevel: level => FractoIndexedTiles.get_set_level('indexed',level),

@@ -69,6 +69,7 @@ export class MeshFileSync {
     capacity = assert_mesh_capacity,
     ttl_ms = 300000,
     read_tile,
+    read_tile_bytes,
     protocol_version = 3,
     publish_file = durable_replace,
   }) {
@@ -78,6 +79,7 @@ export class MeshFileSync {
       capacity,
       ttl_ms,
       read_tile,
+      read_tile_bytes,
       protocol_version,
       publish_file,
     });

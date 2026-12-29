@@ -2222,3 +2222,122 @@ test("T1 dense strips share the 5x5 halo and replay both prefetched cursors", as
   assert.ok(parts.every(part=>!part.length));
   p.blocks.release(p.blocks.blocks.get(offer.id));
 });
+
+import { gunzipSync, gzipSync } from "node:zlib";
+import { StoredSources } from "../terrain/StoredSources.js";
+
+// Files as another program might have written them: same numbers, other text.
+function storeFiles(p, change = (code, data) => data) {
+  const read = p.sync.read_tile, reads = [];
+  p.stored = new StoredSources(async code => {
+    reads.push(code);
+    const tile = await read(code);
+    return tile && change(code, gzipSync(JSON.stringify(tile, null, 1)));
+  });
+  return reads;
+}
+const stream = p => p.metrics.snapshot().streams.find(x => x.worker === "browser");
+
+test("stored sources reach the browser untouched, with the same metadata and meshes as repacked ones", async t => {
+  const p = await square(t, 12), user = "lab:stored";
+  const offer = await p.blocks.claim(user, {request_id:"stored", build:BULK_BUILD});
+  clearInterval(p.timer);
+  const before = readGroup(await p.blocks.sources(user, {...offer, cursor:0}));
+  const reference = await blockPayload(p, offer, user);
+  p.blocks.release(p.blocks.blocks.get(offer.id));
+
+  storeFiles(p);
+  const next = await p.blocks.claim(user, {request_id:"stored-2", build:BULK_BUILD});
+  let parsed = 0;
+  const read = p.sync.read_tile;
+  p.sync.read_tile = code => { parsed++; return read(code); };
+  p.readerIndex = null;
+  const after = readGroup(await p.blocks.sources(user, {...next, cursor:0}));
+  assert.equal(parsed, 0, "pinned sources are not unpacked on the server");
+  assert.deepEqual(after.header.sources, before.header.sources);
+  assert.deepEqual(pageMetadata(after.header), pageMetadata(before.header));
+  assert.ok(after.parts.every(part => gunzipSync(part).includes("\n")), "the stored text itself");
+  assert.equal(stream(p).stored_sources, after.header.sources.length);
+  const payload = await blockPayload(p, next, user);
+  assert.deepEqual(payload.results, reference.results);
+  assert.deepEqual(payload.data, reference.data);
+  assert.equal(p.blocks.results(user, payload.wire()).accepted, "1".repeat(12));
+  await drainBlocks(p);
+  assert.equal(p.active.created, 12);
+});
+
+test("a stored source that does not match is refused by the browser and repacked from checked numbers", async t => {
+  const p = await square(t, 12), user = "lab:doubt", bad = gridCode(1, 0);
+  const first = await p.blocks.claim(user, {request_id:"pin", build:BULK_BUILD});
+  clearInterval(p.timer);
+  await p.blocks.sources(user, {...first, cursor:0});
+  p.blocks.release(p.blocks.blocks.get(first.id));
+  storeFiles(p, (code, data) => code === bad
+    ? gzipSync(JSON.stringify(Array.from({length:256}, () => Array(256).fill([3, 7])))) : data);
+  const second = await p.blocks.claim(user, {request_id:"wrong", build:BULK_BUILD});
+  await assert.rejects(blockPayload(p, second, user), /source mismatch/i);
+  p.blocks.release(p.blocks.blocks.get(second.id));
+  assert.equal(p.stored.trusts(bad), false);
+  const third = await p.blocks.claim(user, {request_id:"again", build:BULK_BUILD});
+  const payload = await blockPayload(p, third, user);
+  assert.equal(payload.data.length, 12);
+  assert.ok(stream(p).repacked_sources > 0);
+});
+
+test("a pinned stored source whose file is gone takes the full path and is recorded as a gap", async t => {
+  const p = await square(t, 12), user = "lab:gone", bad = gridCode(0, 0);
+  const first = await p.blocks.claim(user, {request_id:"pin", build:BULK_BUILD});
+  clearInterval(p.timer);
+  await p.blocks.sources(user, {...first, cursor:0});
+  p.blocks.release(p.blocks.blocks.get(first.id));
+  const read = p.sync.read_tile;
+  p.sync.read_tile = code => code === bad ? null : read(code);
+  p.readerIndex = null;
+  storeFiles(p);
+  const offer = await p.blocks.claim(user, {request_id:"gone", build:BULK_BUILD});
+  const {header} = readGroup(await p.blocks.sources(user, {...offer, cursor:0}));
+  assert.equal(header.gap.source_code, bad);
+});
+
+test("stored sources are bounded, shared while loading and read again after a doubt", async () => {
+  let reads = 0, active = 0, peak = 0;
+  const stored = new StoredSources(async code => {
+    reads++;
+    peak = Math.max(peak, ++active);
+    await new Promise(r => setTimeout(r, 5));
+    active--;
+    if (code === "gone") return null;
+    if (code === "broken") throw Object.assign(Error("disk"), {code:"EIO"});
+    if (code === "busy") throw Error("network");
+    return Buffer.alloc(4);
+  }, {limit: 12, concurrency: 2});
+  const [a, b] = await Promise.all([stored.load("a"), stored.load("a")]);
+  assert.equal(a, b);
+  assert.equal(reads, 1);
+  await Promise.all(["b", "c", "d", "e"].map(code => stored.load(code)));
+  assert.equal(peak, 2);
+  assert.equal(stored.active, 0);
+  assert.equal(stored.bytes, 12);
+  assert.equal(stored.entries.has("a"), false);
+  assert.equal(await stored.load("gone"), null);
+  assert.equal(await stored.load("busy"), null);
+  await assert.rejects(stored.load("broken"), /disk/);
+  stored.doubt(["e"]);
+  assert.equal(stored.trusts("e"), false);
+  assert.equal(stored.bytes, 8);
+});
+
+test("without stored files to pass on every pinned source is repacked as before", async t => {
+  const p = await square(t, 12), user = "lab:local";
+  p.stored = new StoredSources(async () => null);
+  for (const request_id of ["first", "second"]) {
+    const offer = await p.blocks.claim(user, {request_id, build:BULK_BUILD});
+    clearInterval(p.timer);
+    const payload = await blockPayload(p, offer, user);
+    assert.equal(payload.data.length, 12);
+    p.stored.doubted.clear();
+    p.blocks.release(p.blocks.blocks.get(offer.id));
+    p.stored.doubted.clear();
+  }
+  assert.equal(stream(p).stored_sources, 0);
+});

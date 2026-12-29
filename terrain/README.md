@@ -444,3 +444,5 @@ BlockProduction.js reserves eligible squares for operator tabs and materializes 
 ## T1–T4 operator mesh production
 
 For v3 operator blocks, only a lab principal with the negotiated v3-blocks-2 offer can submit trusted geometry. The owner uses the lease window and worker counts, skips producer-side decoding and sampling, and batches storage work. Set FRACTO_MESH_BLOCK_STRICT=1 for full comparisons. A bad lab result may be stored and replicated. The durable outbox can reuse compressed bytes from a bounded recent-file cache.
+
+StoredSources.js sends sources that were checked and pinned before as their stored files, without unpacking them. The browser compares each with its pinned digest. Sources in doubt or without a file take the full path in the window reader. FRACTO_MESH_STORED_SOURCES=false turns this off.
