@@ -1,3 +1,4 @@
+import { decode_terrain_mesh_v3 } from "@fracto/sdk/terrain/MeshV3Node.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -8,41 +9,75 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
-import { mesh_relative_path } from "@fracto/sdk/terrain/Paths.js";
 import {
-  build_terrain_tile,
-  TERRAIN_MESH_PROFILE,
-} from "@fracto/sdk/terrain/Mesh.js";
+  initialize_mesh_storage,
+  mesh_relative_path,
+} from "@fracto/sdk/terrain/Paths.js";
 import {
-  encode_terrain_mesh,
+  fixture_geometry,
+  fixture_file,
+} from "@fracto/sdk/terrain/V3Fixture.js";
+import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Profile.js";
+import {
   terrain_namespace,
-  decode_terrain_mesh,
   encode_window_mesh,
 } from "@fracto/sdk/terrain/Cache.js";
-import { create_window_reader } from "@fracto/sdk/terrain/Window.js";
+import { create_window_reader_v3 } from "@fracto/sdk/terrain/Window.js";
 import { Production } from "../terrain/Production.js";
 import { MeshFileSync } from "../terrain/Sync.js";
 
-import { LegacyRecovery } from "../terrain/LegacyRecovery.js";
-import { recovery_routes } from "../terrain/WorkRoutes.js";
-import { validate_mesh_source } from "@fracto/sdk/terrain/Validation.js";
 const identity = { source_generation: "audit" };
 const sha = (b) => createHash("sha256").update(b).digest("hex");
+const snapshotFor = (codes) =>
+  new Map([...codes].map((code) => [code, sha(JSON.stringify(tile))]));
 const tile = Array.from({ length: 256 }, () => Array(256).fill([0, 7]));
 const sparse = tile.map((c) => c.slice());
 sparse[0][0] = null;
 sparse[12][24] = [-3, -10.5];
-function legacy(code, source = tile, change = () => {}) {
-  const old = build_terrain_tile(source);
+function isolatedFile(code, source = tile, change = () => {}) {
+  const old = fixture_geometry(source, code);
   change(old);
-  return encode_terrain_mesh(old, {
+  return fixture_file(old, {
     ...identity,
     short_code: code,
     namespace: terrain_namespace(identity),
   }).compressed;
 }
-async function lab(t, codes, { layout = "shortcode", read = () => tile } = {}) {
+async function seed(p, codes) {
+  const read = create_window_reader_v3({
+    ...identity,
+    has: (c) => codes.has(c),
+    read_tile: p.sync.read_tile,
+  });
+  for (const code of codes) {
+    const w = await read(code);
+    const { compressed } = encode_window_mesh(w);
+    const { window_sha256, neighbor_mask } = w.metadata;
+    await p.sync.write(code, {
+      expected: null,
+      data: compressed.toString("base64"),
+      record: {
+        short_code: code,
+        status: "ready",
+        sha256: sha(compressed),
+        bytes: compressed.length,
+        window_sha256,
+        neighbor_mask,
+      },
+    });
+  }
+}
+async function lab(
+  t,
+  codes,
+  { layout = "shortcode", read = () => tile, pinned = tile } = {},
+) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "fracto-c6-"));
+  await initialize_mesh_storage({
+    root,
+    layout,
+    namespace_v3: terrain_namespace(identity),
+  });
   const index = new Set(codes);
   const filename = (c) => path.join(root, mesh_relative_path(c, layout));
   const file = (c) => fs.readFile(filename(c));
@@ -60,10 +95,13 @@ async function lab(t, codes, { layout = "shortcode", read = () => tile } = {}) {
     const store = await new MeshInventoryStore({
       root,
       layout,
+      window_index: new Map(
+        [...index].map((c) => [c, sha(JSON.stringify(pinned))]),
+      ),
       source_identity: identity,
-      window_index: index,
       backend: "sqlite",
     }).initialize();
+    store.flight = true;
     p = new Production(
       new MeshFileSync({ inventory_store: store, read_tile: read }),
     );
@@ -77,24 +115,14 @@ async function lab(t, codes, { layout = "shortcode", read = () => tile } = {}) {
   return { root, index, filename, put, file, open, close };
 }
 
-test("C8 accepts diagonal-only contacts and axis mirrors, retires only on request and persists across restart", async (t) => {
+test("v3 accepts diagonal contacts and axis mirrors across restart", async (t) => {
   const f = await lab(t, ["00", "03"]);
-  await f.put("00", legacy("00"));
   let p = await f.open();
   const migration = p.migration;
   assert.equal(p.recovery, undefined);
-  assert.throws(() => new LegacyRecovery(p.sync), /requires v1/);
-  assert.equal(recovery_routes(p).stack.length, 0);
   assert.equal("recovery" in p.overview(), false);
   assert.ok(p.overview().repairs);
-  assert.throws(
-    () =>
-      validate_mesh_source(legacy("00"), "00", tile, p.store.source_identity, {
-        allow_legacy: true,
-      }),
-    /profile_mismatch/,
-  );
-  await migration.correct({ id: "pilot", candidates: f.index });
+  await seed(p, f.index);
   const audit = await migration.acceptance({ id: "pilot" });
   assert.equal(audit.passed, true, JSON.stringify(audit));
   assert.equal(audit.retired, false);
@@ -112,48 +140,17 @@ test("C8 accepts diagonal-only contacts and axis mirrors, retires only on reques
     missing: 0,
     mismatched: 0,
   });
-  const backup =
-    f.filename("00") +
-    ".pre-portable-" +
-    migration.checkpoint("pilot", "00").original_sha256;
-  const original = await fs.readFile(backup);
-  await fs.writeFile(backup, "bad");
-  const commit = () => migration.acceptance({ id: "pilot", retire: true });
-  assert.equal((await commit()).retired, false);
-  await migration.correct({ id: "another" });
-  assert.equal(
-    (await migration.acceptance({ id: "another", retire: true })).retired,
-    false,
-  );
-  await fs.writeFile(backup, original);
-  assert.equal((await commit()).retired, true);
-  assert.equal(p.migration, undefined);
-  assert.throws(() => migration.reserve(), /retired/);
-  await f.close();
-  await assert.rejects(
-    new MeshInventoryStore({
-      root: f.root,
-      source_identity: identity,
-      backend: "sqlite",
-      layout: "shortcode",
-    }).initialize(),
-    /requires the windowed profile/,
-  );
   p = await f.open();
-  assert.equal(p.store.migration_retired, true);
-  assert.equal(p.migration, undefined);
+  assert.equal((await p.migration.acceptance({ id: "restart" })).passed, true);
   assert.ok(p.repairs);
-  await f.put("00", original);
-  await p.store.observe("00");
-  assert.equal(p.store.inventory.get("00").status, "invalid");
-  assert.equal(TERRAIN_MESH_PROFILE.version, 1);
+  assert.equal(p.store.is_validated("00"), true);
 });
 
 test("C8 counts missing contacts, reports raw mismatches, rejects missing receipts and conflicts", async (t) => {
   const f = await lab(t, ["02", "03"]);
   const p = await f.open();
-  const audit = () => p.migration.acceptance({ id: "seams", retire: true });
-  await p.migration.correct({ id: "seams", candidates: f.index });
+  const audit = () => p.migration.acceptance({ id: "seams" });
+  await seed(p, f.index);
   const bytes = await f.file("03");
   await fs.unlink(f.filename("03"));
   const missing = await audit();
@@ -168,7 +165,7 @@ test("C8 counts missing contacts, reports raw mismatches, rejects missing receip
   const altered = tile.map((c) => c.slice());
   altered[0][122] = null;
   altered[0][126] = [0, 500];
-  const read = create_window_reader({
+  const read = create_window_reader_v3({
     ...identity,
     has: (c) => f.index.has(c),
     read_tile: (c) => (c === "03" ? altered : tile),
@@ -177,30 +174,11 @@ test("C8 counts missing contacts, reports raw mismatches, rejects missing receip
   const issues = [];
   const mismatch = await p.migration.acceptance({
     id: "seams",
-    retire: true,
     on_issue: (i) => issues.push(i),
   });
-  assert.equal(mismatch.retired, false);
-  assert.equal(
-    mismatch.levels[0].edges.mismatched,
-    2,
-    JSON.stringify(mismatch),
-  );
-  const edge = issues.find(
-    (i) => i.reason === "edge" && i.coordinate[1] === 378,
-  );
-  assert.deepEqual(edge.codes, ["02", "03"]);
-  assert.deepEqual(edge.coordinate, [256, 378]);
-  assert.deepEqual(edge.validity, [true, false]);
-  assert.notEqual(edge.bits[0], edge.bits[1]);
-  assert.ok(
-    issues.some(
-      (i) =>
-        i.reason === "edge" &&
-        i.validity.every(Boolean) &&
-        i.bits[0] !== i.bits[1],
-    ),
-  );
+  assert.equal(mismatch.passed, false);
+  // A forged source window fails numerical validation before its seams are compared.
+  assert.ok(issues.some((i) => i.code === "03" && i.reason === "unavailable"));
   await f.put("03", bytes);
   const receipts = p.store.journal.validations,
     receipt = receipts.get("03");
@@ -216,50 +194,53 @@ test("C8 counts missing contacts, reports raw mismatches, rejects missing receip
 test("C8 checks neighbour source evidence independently of seam equality", async (t) => {
   const f = await lab(t, ["02", "03"]);
   const p = await f.open();
-  await p.migration.correct({ id: "pins", candidates: f.index });
-  p.store.journal.sources.set(p.ns + "/03", "f".repeat(64));
-  const result = await p.migration.acceptance({ id: "pins", retire: true });
-  assert.equal(result.levels[0].edges.mismatched, 0);
-  assert.equal(result.retired, false);
-  assert.ok(
-    result.issues.some(
-      (i) =>
-        i.reason === "source_identity" && i.code === "02" && i.source === "03",
-    ),
-  );
+  await seed(p, f.index);
+  const next = snapshotFor(f.index);
+  next.set("03", "f".repeat(64));
+  await p.store.activate_index(next);
+  assert.equal(p.store.is_validated("02"), false);
+  assert.equal(p.store.is_validated("03"), false);
+  assert.equal((await p.migration.acceptance({ id: "pins" })).passed, false);
 });
 
-test("C8 refuses empty or non-enumerable coverage, absent checkpoints and open failures", async (t) => {
+test("v3 refuses empty coverage, unpinned inputs and unresolved failures", async (t) => {
   const f = await lab(t, []);
   const p = await f.open();
-  const audit = () => p.migration.acceptance({ id: "check", retire: true });
+  const audit = () => p.migration.acceptance({ id: "check" });
   assert.equal((await audit()).passed, false);
-  await p.store.activate_index({ has: () => false });
-  await assert.rejects(audit(), /enumerable coverage/);
-  await p.store.activate_index(new Set(["00"]));
-  await p.migration.correct({ id: "different", candidates: ["00"] });
+  assert.throws(() => p.store.activate_index({ has: () => false }), /snapshot/);
+  await p.store.activate_index(snapshotFor(["00"]));
   assert.equal((await audit()).passed, false);
-  await p.migration.correct({ id: "check" });
+  await seed(p, new Set(["00"]));
+  assert.equal((await audit()).passed, true);
   p.db
     .prepare("INSERT INTO mesh_failures(ns,code,status) VALUES(?,'00','open')")
     .run(p.ns);
-  assert.equal((await audit()).retired, false);
+  assert.equal((await audit()).passed, false);
   assert.equal(p.store.migration_retired, false);
 });
 
 test("audit includes stale, invalid, missing, unindexed and already current meshes, then performs zero rewrites", async (t) => {
-  assert.equal(TERRAIN_MESH_PROFILE.version, 1);
+  assert.equal(TERRAIN_MESH_PROFILE.version, 3);
   const codes = ["00", "01", "02", "03", "10", "11", "12", "13"];
-  const f = await lab(t, codes, { read: () => sparse, layout: "level" });
+  const f = await lab(t, codes, {
+    read: () => sparse,
+    pinned: sparse,
+    layout: "level",
+  });
   const p = await f.open();
   const originals = {
-    "00": legacy("00", sparse),
-    "01": legacy("01", sparse, (m) => (m.patterns[0] = 0)),
-    "02": legacy("02", sparse, (m) => (m.iterations[0] = 0)),
-    "03": legacy("03", sparse, (m) => (m.iterations[24 * 256 + 12] = 10.5)),
+    "00": isolatedFile("00", sparse),
+    "01": isolatedFile("01", sparse, (m) => (m.patterns[1] = 2)),
+    "02": isolatedFile("02", sparse, (m) => (m.iterations[1] = 0)),
+    "03": isolatedFile(
+      "03",
+      sparse,
+      (m) => (m.iterations[24 * 256 + 12] = -10.25),
+    ),
     10: Buffer.from("corrupt"),
-    11: legacy("11", sparse, (m) => (m.source_sha256 = "a".repeat(64))),
-    12: legacy("12", sparse),
+    11: isolatedFile("11", sparse, (m) => (m.source_sha256 = "a".repeat(64))),
+    12: isolatedFile("12", sparse),
     13: gzipSync(Buffer.alloc(5 * 1024 * 1024)),
   };
   for (const code of codes) {
@@ -283,7 +264,7 @@ test("audit includes stale, invalid, missing, unindexed and already current mesh
       failed: 0,
     },
   ]);
-  const reader = create_window_reader({
+  const reader = create_window_reader_v3({
     ...identity,
     has: (c) => f.index.has(c),
     read_tile: () => sparse,
@@ -309,7 +290,10 @@ test("audit includes stale, invalid, missing, unindexed and already current mesh
         ),
         originals[code],
       );
-    assert.throws(() => decode_terrain_mesh(bytes), { code: "MESH_STALE" });
+    assert.equal(
+      (await decode_terrain_mesh_v3(bytes)).metadata.profile.version,
+      3,
+    );
   }
   for (const code of ["01", "02", "03"])
     assert.equal(
@@ -338,7 +322,7 @@ test("unavailable windows preserve originals, retries recheck dependencies and r
   const f = await lab(t, ["02", "03"], {
     read: (code) => (code === "03" && !available ? null : tile),
   });
-  const old = legacy("02");
+  const old = isolatedFile("02");
   await f.put("02", old);
   const p = await f.open();
   const run = () => p.migration.correct({ id: "retry" });
@@ -351,7 +335,7 @@ test("unavailable windows preserve originals, retries recheck dependencies and r
   available = true;
   assert.equal((await run()).levels[0].corrected, 1);
   const a = await f.file("02");
-  await p.store.activate_index(new Set(["02"]));
+  await p.store.activate_index(snapshotFor(new Set(["02"])));
   assert.equal((await run()).levels[0].corrected, 1);
   const b = await f.file("02");
   assert.notEqual(sha(a), sha(b));
@@ -367,7 +351,7 @@ test("unavailable windows preserve originals, retries recheck dependencies and r
 
 test("capacity and conflicting originals stop publication, including changes during the intent", async (t) => {
   const f = await lab(t, ["02"]);
-  const original = legacy("02");
+  const original = isolatedFile("02");
   await f.put("02", original);
   const p = await f.open();
   const run = () => p.migration.correct({ id: "race" });
@@ -405,7 +389,7 @@ test("capacity and conflicting originals stop publication, including changes dur
 
 test("reject a damaged backup and quarantine an unexpected but decodable read-back", async (t) => {
   const f = await lab(t, ["02"]);
-  const original = legacy("02");
+  const original = isolatedFile("02");
   await f.put("02", original);
   const p = await f.open();
   const backup = f.filename("02") + ".pre-portable-" + sha(original);
@@ -439,7 +423,7 @@ test("reject a damaged backup and quarantine an unexpected but decodable read-ba
   assert.deepEqual(await fs.readFile(backup), original);
 });
 
-test("source conflicts across passes quarantine all overlapping meshes across restarts even when boundary heights agree", async (t) => {
+test("source drift holds correction without overriding the pinned v3 snapshot", async (t) => {
   let current = tile;
   const f = await lab(t, ["02", "03"], {
     read: (c) => (c === "03" ? current : tile),
@@ -452,17 +436,14 @@ test("source conflicts across passes quarantine all overlapping meshes across re
   current[120][120] = [0, 555];
   const result = await p.migration.correct({ id: "second" });
   assert.equal(result.levels[0].held, 2);
-  assert.equal(p.store.inventory.summary().invalid, 2);
-  assert.equal(p.store.is_validated("03"), false);
+  assert.equal(p.store.window_index.digest("03"), sha(JSON.stringify(tile)));
   assert.deepEqual(await f.file("02"), original);
   current = tile;
   p = await f.open();
   await p.store.reconcile({ force: true });
-  assert.equal(p.store.inventory.summary().invalid, 2);
-  assert.equal((await p.migration.correct({ id: "third" })).levels[0].held, 2);
   assert.equal(
-    (await p.migration.acceptance({ id: "first", retire: true })).retired,
-    false,
+    (await p.migration.correct({ id: "third" })).levels[0].verified,
+    2,
   );
 });
 
@@ -471,7 +452,7 @@ test("a changed numerical digest in the same generation blocks a resumed correct
   const f = await lab(t, ["02", "03"], {
     read: (code) => (code === "03" ? neighbour : tile),
   });
-  await f.put("02", legacy("02"));
+  await f.put("02", isolatedFile("02"));
   const p = await f.open();
   const run = () => p.migration.correct({ id: "generation" });
   assert.equal((await run()).levels[0].corrected, 1);
@@ -480,16 +461,16 @@ test("a changed numerical digest in the same generation blocks a resumed correct
   assert.equal((await run()).levels[0].held, 1);
   assert.equal(
     p.migration.checkpoint("generation", "02").reason,
-    "source_changed",
+    "window_unavailable",
   );
-  assert.equal(p.store.is_validated("02"), false);
+  assert.equal(p.store.window_index.digest("03"), sha(JSON.stringify(tile)));
   assert.deepEqual(await f.file("02"), bytes);
 });
 
 for (const phase of ["before", "after"])
   test("resume after abrupt exit " + phase + " rename", async (t) => {
     const f = await lab(t, ["02"]);
-    const original = legacy("02");
+    const original = isolatedFile("02");
     await f.put("02", original);
     const result = spawnSync(
       process.execPath,
@@ -529,9 +510,9 @@ test("route the union to unique assigned owners and preserve non-owner originals
     b = await lab(t, ["003"]);
   const p = await a.open(),
     q = await b.open();
-  const old = legacy("003");
+  const old = isolatedFile("003");
   await a.put("003", old);
-  await a.put("02", legacy("02"));
+  await a.put("02", isolatedFile("02"));
   const correct = () =>
     p.migration.correct({
       id: "route",

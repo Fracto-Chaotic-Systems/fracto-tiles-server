@@ -20,12 +20,9 @@ import { randomUUID } from "node:crypto";
 import { compute_mesh } from "./Compute.js";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 import { mesh_relative_path } from "@fracto/sdk/terrain/Paths.js";
-import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Mesh.js";
 import {
-  decode_terrain_mesh,
   write_terrain_manifest,
 } from "@fracto/sdk/terrain/Cache.js";
-import { LegacyRecovery } from "./LegacyRecovery.js";
 import { digest, publish, publish_group, reject } from "./Publication.js";
 import { stage_file } from "@fracto/sdk/terrain/DurableFile.js";
 import { MAX_MESH_BYTES } from "./Sync.js";
@@ -111,14 +108,15 @@ export class Production {
  result TEXT,token TEXT,principal TEXT,PRIMARY KEY(job,idx),UNIQUE(job,code));
  CREATE INDEX IF NOT EXISTS production_pending ON production_tiles(job,state,idx);
  CREATE UNIQUE INDEX IF NOT EXISTS production_tokens ON production_tiles(token) WHERE token IS NOT NULL;`);
-    if (this.store.inventory.windowed) {
+    if (!this.store.inventory.windowed) throw Error("v3 mesh inventory required");
+    {
       this.repairs = new MeshRepairs(this);
       if (
         (!this.store.v3 || this.store.flight) &&
         !this.store.migration_retired
       )
         this.migration = new MeshMigration(this);
-    } else this.recovery = new LegacyRecovery(sync);
+    }
     this.failures = new MeshFailures(this);
     trace_methods(this, { claim: "mesh.claim", submit: "mesh.receive" });
     this.resumePolicy();
@@ -188,9 +186,7 @@ export class Production {
     return Boolean(this.active || this.migration?.running);
   }
   eligible(code) {
-    return this.repairs
-      ? this.repairs.eligible(code)
-      : this.recovery.eligible(code);
+    return this.repairs.eligible(code);
   }
   enqueue(plan) {
     if (
@@ -541,9 +537,7 @@ export class Production {
         waiting: this.browserClaims.waiting,
         capacity: this.dynamicBrowsers ? null : this.browserLimit,
       },
-      ...(this.repairs
-        ? { repairs: this.repairs.view() }
-        : { recovery: this.recovery.overview(this.now()) }),
+      repairs: this.repairs.view(),
       queue: this.targets.view(),
       rollout: {
         browserLimit: this.dynamicBrowsers ? null : this.browserLimit,
@@ -918,32 +912,7 @@ export class Production {
         return null;
       }
       l.expected = existing?.sha256;
-      if (this.store.inventory.windowed) return await this.prepareWindow(l);
-      const source = await l.telemetry.run(() =>
-        l.metrics.time("source_ms", () => this.sync.read_tile(code)),
-      );
-      this.check(token, user);
-      if (!source) throw Error("source unavailable");
-      l.json = JSON.stringify(source);
-      l.sha = digest(l.json);
-      l.telemetry.event("started", { reason: "lease_prepared" });
-      if (
-        existing &&
-        this.recovery.records.get(code)?.source_sha256 !== l.sha
-      ) {
-        this.complete(l, "held", { diagnostic: "source_changed" });
-        return null;
-      }
-      return {
-        token,
-        job_id: j.id,
-        scope: j.plan.region.scope,
-        metadata,
-        profile: TERRAIN_MESH_PROFILE,
-        source_sha256: l.sha,
-        expires: l.until,
-        source_url: "/mesh-work/" + token + "/source",
-      };
+      return await this.prepareWindow(l);
     } catch (e) {
       if (["MESH_CAPACITY", "ENOSPC"].includes(e.code)) {
         this.capacityStop();
@@ -989,11 +958,9 @@ export class Production {
     this.fail();
   }
   async describe(code, bytes) {
-    const { metadata: m, raw_bytes } = this.store.inventory.windowed
-      ? await window_codec(this.store.inventory.profile).decode(
+    const { metadata: m, raw_bytes } = await window_codec(this.store.inventory.profile).decode(
           gunzipSync(bytes, { maxOutputLength: MAX_MESH_BYTES }),
-        )
-      : decode_terrain_mesh(bytes, false);
+        );
     return {
       file: mesh_relative_path(code, this.store.layout),
       sha256: digest(bytes),
@@ -1093,28 +1060,7 @@ export class Production {
           sha256: submitted === compressed ? submitted_sha256 : digest(bytes),
           bytes: bytes.length,
         };
-      } else if (user === "local")
-        result = await this.describe(l.row.code, bytes);
-      else {
-        const verified = await l.telemetry.run(() =>
-          compute_mesh(
-            {
-              operation: "verify",
-              json: l.json,
-              metadata: l.metadata,
-              bytes,
-            },
-            l.metrics,
-          ),
-        );
-        if (!verified) reject("mesh validation failed", 422);
-        result = {
-          file: mesh_relative_path(l.row.code, this.store.layout),
-          sha256: digest(bytes),
-          bytes: bytes.length,
-          ...verified,
-        };
-      }
+      } else reject("missing mesh window", 422);
       return await this.preparePublication(l, bytes, result, async (fresh) => {
         const queued = performance.now();
         return this.queuePublication(l, async (append, completed) => {
@@ -1193,11 +1139,7 @@ export class Production {
             failed_tiles.push({
               short_code: row.code,
               reason:
-                row.state === "held"
-                  ? this.repairs
-                    ? "repair_held"
-                    : "legacy_review"
-                  : "mesh_build_failed",
+                row.state === "held" ? "repair_held" : "mesh_build_failed",
             });
         }
         j.result = await write_terrain_manifest({
@@ -1231,17 +1173,7 @@ export class Production {
               await this.submit(task.token, "local", l.localBuild.compressed);
               return;
             }
-            const compressed = Buffer.from(
-              await compute_mesh(
-                {
-                  operation: "build",
-                  json: l.json,
-                  metadata: l.metadata,
-                },
-                l.metrics,
-              ),
-            );
-            await this.submit(task.token, "local", compressed);
+            throw Error("missing mesh window");
           }
         } catch (e) {
           if (this.store.journal.failure) throw e;

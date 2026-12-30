@@ -1,3 +1,4 @@
+import { v3Files } from "./v3_files.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -6,12 +7,12 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import {
-  build_terrain_tile,
-  TERRAIN_MESH_PROFILE,
-} from "@fracto/sdk/terrain/Mesh.js";
+  fixture_geometry,
+  fixture_file,
+} from "@fracto/sdk/terrain/V3Fixture.js";
+import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Profile.js";
 import {
   cache_terrain_plan,
-  encode_terrain_mesh,
   terrain_namespace,
 } from "@fracto/sdk/terrain/Cache.js";
 import { MeshFileSync } from "../terrain/Sync.js";
@@ -20,9 +21,9 @@ const identity = { source_generation: "receipt-tests" };
 const source = Array.from({ length: 256 }, () =>
   Array.from({ length: 256 }, () => [2, 42]),
 );
-const mesh = build_terrain_tile(source);
+const mesh = fixture_geometry(source);
 const encode = (code, variant = "a") =>
-  encode_terrain_mesh(mesh, {
+  fixture_file(mesh, {
     short_code: code,
     namespace: terrain_namespace(identity),
     source_generation: identity.source_generation,
@@ -38,7 +39,10 @@ const fixture = async (t) => {
     assert.ok(path.basename(root).startsWith("fracto-validation-receipts-"));
     await fs.rm(root, { recursive: true, force: true });
   });
-  const options = { root, layout: "shortcode", source_identity: identity };
+  const { options, read } = await v3Files(root, "shortcode", identity, source, [
+    "00",
+    "011",
+  ]);
   const store = await new MeshInventoryStore(options).initialize();
   const write = async (code, variant) =>
     fs.writeFile(path.join(root, `${code}.gz`), encode(code, variant));
@@ -52,7 +56,7 @@ const fixture = async (t) => {
         return source;
       },
     });
-  return { root, options, store, write, make, reads: () => reads };
+  return { root, read, options, store, write, make, reads: () => reads };
 };
 const catalog = async (sync) => {
   const opened = await sync.open();
@@ -94,22 +98,32 @@ test("changed, corrupt and missing files invalidate trust; imports earn receipts
   const old = f.store.inventory.get("00").sha256;
   await f.write("00", "changed");
   const changed = await catalog(sync);
-  assert.equal(changed.validation.verified, 1);
-  assert.equal(f.reads(), 2);
+  assert.equal(changed.validation.verified, 0);
+  assert.equal(f.store.is_validated("00"), false);
+  assert.equal(f.store.inventory.get("00").status, "invalid");
+  assert.equal(f.reads(), 1);
   assert.notEqual(f.store.inventory.get("00").sha256, old);
-  const bytes = encode("01"),
-    record = { sha256: sha(bytes), bytes: bytes.length };
-  await sync.write("01", {
+  const bytes = encode("011"),
+    { neighbor_mask, window_sha256 } = (await f.read("011")).metadata,
+    record = {
+      short_code: "011",
+      status: "ready",
+      neighbor_mask,
+      window_sha256,
+      sha256: sha(bytes),
+      bytes: bytes.length,
+    };
+  await sync.write("011", {
     data: bytes.toString("base64"),
     record,
     expected: null,
   });
-  assert.equal(f.store.is_validated("01"), true);
-  assert.equal(f.reads(), 3);
-  assert.equal((await catalog(sync)).validation.trusted, 2);
+  assert.equal(f.store.is_validated("011"), true);
+  assert.equal(f.reads(), 2);
+  assert.equal((await catalog(sync)).validation.trusted, 1);
   assert.equal(
     (
-      await sync.write("01", {
+      await sync.write("011", {
         data: bytes.toString("base64"),
         record,
         expected: null,
@@ -117,11 +131,11 @@ test("changed, corrupt and missing files invalidate trust; imports earn receipts
     ).reused,
     true,
   );
-  await sync.read("01", record);
-  assert.equal(f.reads(), 3);
-  await fs.writeFile(path.join(f.root, "01.gz"), "corrupt");
-  await assert.rejects(sync.read("01", record), /mesh_checksum_mismatch/);
-  assert.equal(f.store.is_validated("01"), false);
+  await sync.read("011", record);
+  assert.equal(f.reads(), 2);
+  await fs.writeFile(path.join(f.root, "011.gz"), "corrupt");
+  await assert.rejects(sync.read("011", record), /mesh_checksum_mismatch/);
+  assert.equal(f.store.is_validated("011"), false);
   await fs.unlink(path.join(f.root, "00.gz"));
   await catalog(sync);
   assert.equal(f.store.is_validated("00"), false);
@@ -145,12 +159,14 @@ test("receipt loss, incompatible source generations and validator versions requi
   assert.equal(owner.is_validated("00"), false);
   await catalog(f.make(owner));
   assert.equal(f.reads(), 3);
-  const other = await new MeshInventoryStore({
-    ...f.options,
-    source_identity: { source_generation: "other" },
-  }).initialize();
-  assert.equal(other.is_validated("00"), false);
-  assert.equal(other.inventory.get("00").status, "stale");
+  await assert.rejects(
+    async () =>
+      new MeshInventoryStore({
+        ...f.options,
+        source_identity: { source_generation: "other" },
+      }).initialize(),
+    /Mesh store metadata does not match/,
+  );
 });
 
 test("journal replay retains proof, but a torn journal or failed receipt append never creates trust", async (t) => {
@@ -171,7 +187,7 @@ test("journal replay retains proof, but a torn journal or failed receipt append 
   await f.store.confirm_validation("00", checksum); // Durable journal, not checkpointed.
   let owner = await new MeshInventoryStore(f.options).initialize();
   assert.equal(owner.is_validated("00"), true);
-  await owner.begin("00");
+  await owner.begin("00", owner.inventory.get("00"));
   assert.equal(owner.is_validated("00"), false);
   await owner.recover_pending();
   assert.equal(
@@ -203,7 +219,8 @@ test("fresh local builds earn trust through the publication handshake; reused un
       mesh_layout: "shortcode",
       source_identity: identity,
       read_tile: async () => source,
-      before_write: (code) => f.store.begin(code),
+      window_index: f.options.window_index,
+      before_write: (code, record) => f.store.begin(code, record),
       after_tile: (code, evidence) =>
         f.store.observe(code, { complete: true, ...evidence }),
     });
@@ -231,7 +248,7 @@ test(
     const f = await fixture(t);
     await f.write("00");
     await catalog(f.make());
-    await f.write("01");
+    await f.write("011");
     let entered, release;
     const waiting = new Promise((resolve) => {
       entered = resolve;
@@ -273,14 +290,16 @@ test("a changed mesh build profile invalidates persisted source-validation recei
   const f = await fixture(t);
   await f.write("00");
   await catalog(f.make());
-  // Change the build within v1. A v2 store also requires a numerical index.
-  const smoothing = TERRAIN_MESH_PROFILE.smoothing;
-  try {
-    TERRAIN_MESH_PROFILE.smoothing = smoothing + "-changed";
-    const changed = await new MeshInventoryStore(f.options).initialize();
-    assert.equal(changed.is_validated("00"), false);
-    assert.equal(changed.inventory.get("00").status, "stale");
-  } finally {
-    TERRAIN_MESH_PROFILE.smoothing = smoothing;
-  }
+  await assert.rejects(
+    async () =>
+      new MeshInventoryStore({
+        ...f.options,
+        source_identity: {
+          ...identity,
+          profile: { ...TERRAIN_MESH_PROFILE, smoothing: "changed" },
+        },
+      }).initialize(),
+    /Unsupported terrain profile/,
+  );
+  assert.equal(f.store.is_validated("00"), true);
 });

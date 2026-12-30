@@ -3,7 +3,6 @@ import {
   window_fields,
   same_window,
 } from "@fracto/sdk/terrain/Dependencies.js";
-import { WINDOW_VALIDATION_VERSION } from "@fracto/sdk/terrain/InventoryJournal.js";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 import { compute_mesh } from "./Compute.js";
 import { digest, publish, reject } from "./Publication.js";
@@ -57,7 +56,7 @@ async function verifyCurrent(store, code, bytes, metadata) {
     },
     {
       type: "validated",
-      version: store.v3 ? 3 : WINDOW_VALIDATION_VERSION,
+      version: 3,
       short_code: code,
       namespace,
       sha256,

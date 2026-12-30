@@ -3,19 +3,10 @@ import { decode_terrain_bytes_v3 } from "@fracto/sdk/terrain/MeshV3.js";
 import { Worker, isMainThread, parentPort } from "node:worker_threads";
 import { trace_activity } from "@fracto/sdk/utils/TelemetryContext.js";
 import { gunzipSync } from "node:zlib";
-import {
-  encode_terrain_mesh,
-  encode_window_mesh,
-} from "@fracto/sdk/terrain/Cache.js";
-import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
-import { pack_terrain_mesh } from "@fracto/sdk/terrain/Pack.js";
-import { validate_mesh_source } from "@fracto/sdk/terrain/Validation.js";
+import { encode_window_mesh } from "@fracto/sdk/terrain/Cache.js";
 
 // One reusable CPU lane keeps gzip and numerical comparisons off the HTTP event loop.
-function compute(
-  { operation, json, metadata, code, identity, bytes, window },
-  timing,
-) {
+function compute({ operation, metadata, code, bytes, window }, timing) {
   if (operation === "block-inspect") {
     const raw = gunzipSync(bytes, { maxOutputLength: MAX_COMPACT_BYTES });
     return decode_terrain_bytes_v3(raw).then(({ metadata: m }) => {
@@ -49,22 +40,7 @@ function compute(
       return encode_window_mesh(window, bytes, timing);
     throw Error("Unsupported window operation");
   }
-  const tile = JSON.parse(json);
-  if (operation === "recover")
-    return validate_mesh_source(Buffer.from(bytes), code, tile, identity, {
-      allow_legacy: true,
-    });
-  const geometry = build_terrain_tile(tile);
-  if (operation === "build")
-    return encode_terrain_mesh(geometry, metadata).compressed;
-  const raw = gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 });
-  if (!raw.equals(pack_terrain_mesh(geometry, metadata))) return false;
-  return {
-    raw_bytes: raw.length,
-    vertex_count: geometry.vertex_count,
-    triangle_count: geometry.triangle_count,
-    source_sha256: geometry.source_sha256,
-  };
+  throw Error("missing mesh window");
 }
 if (!isMainThread)
   parentPort.on("message", async (task) => {

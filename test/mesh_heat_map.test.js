@@ -15,6 +15,9 @@ const add = (index, short_code, changes = {}) =>
   index.upsert({
     short_code,
     namespace: index.namespace,
+    neighbor_mask: 0,
+    window_sha256: "b".repeat(64),
+    dependency_current: true,
     compressed_bytes: 123,
     sha256: "a".repeat(64),
     ...changes,

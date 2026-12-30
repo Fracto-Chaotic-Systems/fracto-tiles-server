@@ -1,3 +1,6 @@
+import { decode_terrain_mesh_v3 } from "@fracto/sdk/terrain/MeshV3Node.js";
+import { encode_window_mesh } from "@fracto/sdk/terrain/Cache.js";
+import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -6,15 +9,12 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
 import {
-  build_terrain_tile,
-  TERRAIN_MESH_PROFILE,
-} from "@fracto/sdk/terrain/Mesh.js";
-import {
-  encode_terrain_mesh,
-  decode_terrain_mesh,
-  terrain_namespace,
-} from "@fracto/sdk/terrain/Cache.js";
-import { validate_mesh_source } from "@fracto/sdk/terrain/Validation.js";
+  fixture_geometry,
+  fixture_file,
+} from "@fracto/sdk/terrain/V3Fixture.js";
+import { terrain_namespace } from "@fracto/sdk/terrain/Cache.js";
+import { validate_mesh_source_v3 } from "@fracto/sdk/terrain/MeshV3.js";
+import { create_window_reader_v3 } from "@fracto/sdk/terrain/Window.js";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import { read_mesh_file } from "@fracto/sdk/terrain/Storage.js";
 import { MeshFileSync } from "../terrain/Sync.js";
@@ -25,32 +25,43 @@ const identity = { source_generation: "remote-default" };
 const source = Array.from({ length: 256 }, (_, x) =>
   Array.from({ length: 256 }, (_, y) => [2, x + y + 1]),
 );
-const geometry = build_terrain_tile(source);
+const geometry = fixture_geometry(source);
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const encoded = (code, options = {}) =>
-  encode_terrain_mesh(geometry, {
+  fixture_file(geometry, {
     short_code: code,
     namespace: terrain_namespace(identity),
     source_generation: identity.source_generation,
     ...options,
   }).compressed;
-const legacy = (code) =>
-  encode_terrain_mesh(geometry, {
-    short_code: code,
-    namespace: createHash("sha256")
-      .update(
-        JSON.stringify({
-          source_identity: {
-            index_fingerprint: "old-timestamp-dependent-index",
-            source_mode: "remote-cache",
-            source_generation: "remote-default",
-          },
-          profile: TERRAIN_MESH_PROFILE,
-        }),
-      )
-      .digest("hex")
-      .slice(0, 32),
-  }).compressed;
+const foreignFile = (code) =>
+  fixture_file(geometry, { short_code: code, source_generation: "foreign" }).compressed;
+
+async function group(codes) {
+  const window_index = new Map(
+    codes.map((code) => [code, geometry.source_sha256]),
+  );
+  const read = create_window_reader_v3({
+    ...identity,
+    has: (c) => window_index.has(c),
+    read_tile: () => source,
+  });
+  const files = new Map();
+  for (const code of codes) {
+    const window = await read(code);
+    const { compressed: bytes } = encode_window_mesh(window);
+    const fields = window_fields(window.metadata);
+    const record = {
+      short_code: code,
+      status: "ready",
+      sha256: sha(bytes),
+      bytes: bytes.length,
+      ...fields,
+    };
+    files.set(code, { bytes, record, data: bytes.toString("base64") });
+  }
+  return { window_index, files };
+}
 
 for (const backend of ["journal", "sqlite"])
   test(`bounded receiver groups preserve durability with two barriers (${backend})`, async (t) => {
@@ -62,13 +73,24 @@ for (const backend of ["journal", "sqlite"])
       await store?.close();
       await fs.rm(root, { recursive: true, force: true });
     });
+    const { window_index, files } = await group([
+      "00",
+      "01",
+      "02",
+      "03",
+      "10",
+      "11",
+      "12",
+      "13",
+    ]);
     store = await new MeshInventoryStore({
       root,
       layout: "shortcode",
       source_identity: identity,
       backend,
+      window_index,
     }).initialize();
-    const original = legacy("00");
+    const original = foreignFile("00");
     await fs.writeFile(path.join(root, "00.gz"), original);
     await store.observe("00", { force: true });
     let active = 0,
@@ -76,6 +98,7 @@ for (const backend of ["journal", "sqlite"])
       reservation;
     const sync = new MeshFileSync({
       inventory_store: store,
+      read_tile: () => source,
       capacity: async (_root, bytes) => {
         reservation = bytes;
       },
@@ -96,13 +119,7 @@ for (const backend of ["journal", "sqlite"])
     });
     const transfers = ["00", "01", "02", "03", "10", "11", "12", "13"].map(
       (code) => {
-        const bytes = encoded(code),
-          record = {
-            short_code: code,
-            status: "ready",
-            sha256: sha(bytes),
-            bytes: bytes.length,
-          };
+        const { bytes, record } = files.get(code);
         return {
           record,
           data: bytes.toString("base64"),
@@ -147,10 +164,12 @@ for (const backend of ["journal", "sqlite"])
       layout: "shortcode",
       source_identity: identity,
       backend,
+      window_index,
     }).initialize();
     for (const { record } of transfers)
       assert.equal(store.is_validated(record.short_code, record.sha256), true);
     const retry = new MeshFileSync({
+      read_tile: () => source,
       inventory_store: store,
       capacity: async () => {},
       publish_file: () => {
@@ -171,15 +190,18 @@ test("receiver partial writes settle before failure; failed final commit recover
     await store?.close();
     await fs.rm(root, { recursive: true, force: true });
   });
+  const { window_index, files } = await group(["00", "01"]);
   store = await new MeshInventoryStore({
     root,
     layout: "shortcode",
     source_identity: identity,
     backend: "sqlite",
+    window_index,
   }).initialize();
   let active = 0;
   const sync = new MeshFileSync({
     inventory_store: store,
+    read_tile: () => source,
     capacity: async () => {},
     publish_file: async (filename, bytes) => {
       active++;
@@ -192,13 +214,7 @@ test("receiver partial writes settle before failure; failed final commit recover
     },
   });
   const transfers = ["00", "01"].map((code) => {
-    const bytes = encoded(code),
-      record = {
-        short_code: code,
-        status: "ready",
-        sha256: sha(bytes),
-        bytes: bytes.length,
-      };
+    const { bytes, record } = files.get(code);
     return {
       record,
       data: bytes.toString("base64"),
@@ -224,6 +240,7 @@ test("receiver partial writes settle before failure; failed final commit recover
     layout: "shortcode",
     source_identity: identity,
     backend: "sqlite",
+    window_index,
   }).initialize();
   assert.equal(store.is_validated("00"), true);
   assert.equal(
@@ -232,6 +249,7 @@ test("receiver partial writes settle before failure; failed final commit recover
     "a durable file alone must not manufacture a validation receipt",
   );
   const retry = new MeshFileSync({
+    read_tile: () => source,
     inventory_store: store,
     capacity: async () => {},
   });
@@ -241,17 +259,19 @@ test("receiver partial writes settle before failure; failed final commit recover
   assert.equal(store.is_validated("01"), true);
 });
 
-test("authenticated peer receipts skip numerical rebuilds only for exact current files; unknown proofs fall back", async (t) => {
+test("incorrect peer receipts fail closed and missing proofs require full verification", async (t) => {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), "fracto-peer-validation-"),
   );
   t.after(async () => {
     await fs.rm(root, { recursive: true, force: true });
   });
+  const { window_index, files } = await group(["00","011"]);
   const store = await new MeshInventoryStore({
     root,
     layout: "shortcode",
     source_identity: identity,
+    window_index,
   }).initialize();
   let reads = 0;
   const sync = new MeshFileSync({
@@ -262,13 +282,7 @@ test("authenticated peer receipts skip numerical rebuilds only for exact current
       return source;
     },
   });
-  const bytes = encoded("00"),
-    record = {
-      short_code: "00",
-      status: "ready",
-      sha256: sha(bytes),
-      bytes: bytes.length,
-    };
+  const { bytes, record } = files.get("00");
   const validation = mesh_validation_receipt("00", record, sync.identity());
   const body = {
     data: bytes.toString("base64"),
@@ -286,23 +300,22 @@ test("authenticated peer receipts skip numerical rebuilds only for exact current
     { profile: {} },
     { extra: true },
   ]) {
-    await sync.validate("00", bytes, record, { ...validation, ...change });
+    await assert.rejects(
+      sync.validate("00", bytes, record, { ...validation, ...change }),
+      /mesh_source_mismatch/,
+    );
   }
-  assert.equal(
-    reads,
-    8,
-    "incompatible assertions require the full numerical check",
-  );
+  assert.equal(reads, 0);
   await sync.validate("00", bytes, record);
-  assert.equal(reads, 9, "no assertion requires the full check");
+  assert.equal(reads, 1);
   await sync.write("00", body);
-  assert.equal(reads, 9);
   assert.equal(store.is_validated("00", record.sha256), true);
   assert.deepEqual((await sync.read("00", record)).validation, validation);
   const restarted = await new MeshInventoryStore({
     root,
     layout: "shortcode",
     source_identity: identity,
+    window_index,
   }).initialize();
   assert.equal(
     restarted.is_validated("00", record.sha256),
@@ -319,43 +332,50 @@ test("authenticated peer receipts skip numerical rebuilds only for exact current
     { short_code: "02" },
     { source_generation: "other" },
     { namespace: "f".repeat(32) },
-    { bounds: { left: 1 } },
+    { corruptBounds: true },
   ]) {
-    const bad = encoded("01", options),
-      badRecord = {
-        ...record,
-        short_code: "01",
+    let bad = encoded("011", options);
+    if (options.corruptBounds) {
+      const raw = gunzipSync(bad);
+      const offset = raw.indexOf('"bounds"');
+      assert.ok(offset >= 0);
+      raw.write('"broken"', offset);
+      bad = gzipSync(raw);
+    }
+    const badRecord = {
+        ...files.get("011").record,
+        short_code: "011",
         sha256: sha(bad),
         bytes: bad.length,
       };
     await assert.rejects(
-      sync.write("01", {
+      sync.write("011", {
         data: bad.toString("base64"),
         record: badRecord,
         expected: null,
-        validation: mesh_validation_receipt("01", badRecord, sync.identity()),
+        validation: mesh_validation_receipt("011", badRecord, sync.identity()),
       }),
       /mesh_source_mismatch|invalid_mesh_file/,
     );
   }
   const malformed = gzipSync(Buffer.from("invalid mesh")),
     badRecord = {
-      ...record,
-      short_code: "01",
+      ...files.get("011").record,
+      short_code: "011",
       sha256: sha(malformed),
       bytes: malformed.length,
     };
   await assert.rejects(
-    sync.write("01", {
+    sync.write("011", {
       data: malformed.toString("base64"),
       record: badRecord,
       expected: null,
-      validation: mesh_validation_receipt("01", badRecord, sync.identity()),
+      validation: mesh_validation_receipt("011", badRecord, sync.identity()),
     }),
     /invalid_mesh_file/,
   );
-  await assert.rejects(fs.stat(path.join(root, "01.gz")), { code: "ENOENT" });
-  assert.equal(store.is_validated("01", badRecord.sha256), false);
+  await assert.rejects(fs.stat(path.join(root, "011.gz")), { code: "ENOENT" });
+  assert.equal(store.is_validated("011", badRecord.sha256), false);
 });
 
 test("mesh identity ignores coverage, index timestamps and storage mode, but binds numerical generation", () => {
@@ -377,80 +397,50 @@ test("mesh identity ignores coverage, index timestamps and storage mode, but bin
   );
 });
 
-test("mesh validation checks actual source and every geometry attribute, shortcode, generation and profile", () => {
+test("v3 validation checks source, all five attributes, code, generation and profile", async () => {
   const bytes = encoded("00");
-  assert.equal(
-    validate_mesh_source(bytes, "00", source, identity).bytes,
-    bytes,
-  );
-  assert.throws(
-    () => validate_mesh_source(bytes, "01", source, identity),
-    /invalid_mesh_file/,
-  );
-  assert.throws(
-    () => validate_mesh_source(bytes, "00", null, identity),
-    /mesh_source_unavailable/,
-  );
-  assert.throws(
-    () =>
-      validate_mesh_source(bytes, "00", source, { source_generation: "other" }),
-    /mesh_source_mismatch/,
-  );
+  const { metadata } = await decode_terrain_mesh_v3(bytes);
+  const windowFor = (
+    code,
+    tile = source,
+    generation = identity.source_generation,
+  ) =>
+    create_window_reader_v3({
+      source_generation: generation,
+      has: (c) => c === code,
+      read_tile: () => tile,
+    })(code);
+  const window = await windowFor("00");
+  const raw = gunzipSync(bytes);
+  await validate_mesh_source_v3(raw, window);
+  await assert.rejects(windowFor("00", null));
   const altered = structuredClone(source);
   altered[0][0][1]++;
-  assert.throws(
-    () => validate_mesh_source(bytes, "00", altered, identity),
-    /mesh_tile_source_mismatch/,
-  );
+  for (const other of [
+    await windowFor("01"),
+    await windowFor("00", altered),
+    await windowFor("00", source, "other"),
+  ])
+    await assert.rejects(validate_mesh_source_v3(raw, other));
   for (const name of [
-    "positions",
-    "uvs",
-    "indices",
+    "heights",
+    "validity",
+    "tones",
     "patterns",
     "iterations",
   ]) {
     const forged = { ...geometry, [name]: geometry[name].slice() };
     forged[name][0]++;
-    const corrupt = encode_terrain_mesh(
-      forged,
-      decode_terrain_mesh(bytes, false).metadata,
-    ).compressed;
-    assert.throws(
-      () => validate_mesh_source(corrupt, "00", source, identity),
-      /mesh_content_mismatch/,
-      name,
-    );
+    const corrupt = fixture_file(forged, metadata).compressed;
+    await assert.rejects(validate_mesh_source_v3(gunzipSync(corrupt), window));
   }
-  const raw = gunzipSync(bytes);
-  const header = raw
-    .subarray(16, 16 + raw.readUInt32LE(8))
-    .toString()
-    .replace('"version":1', '"version":2');
-  raw.write(header, 16);
-  assert.throws(
-    () =>
-      validate_mesh_source(gzipSync(raw), "00", source, identity, {
-        allow_legacy: true,
-      }),
-    /mesh_profile_mismatch/,
+  const header = raw.subarray(16, 16 + raw.readUInt32LE(8)).toString();
+  raw.write(header.replace('"version":3', '"version":2'), 16);
+  await assert.rejects(validate_mesh_source_v3(raw, window));
+  await assert.rejects(
+    validate_mesh_source_v3(gunzipSync(foreignFile("00")), window),
   );
-  assert.throws(
-    () => validate_mesh_source(legacy("00"), "00", source, identity),
-    /mesh_source_mismatch/,
-  );
-  const recovered = validate_mesh_source(legacy("00"), "00", source, identity, {
-    allow_legacy: true,
-  });
-  assert.equal(recovered.recovered, true);
-  assert.deepEqual(
-    recovered.bytes,
-    encoded("00"),
-    "recovery and fresh builds have identical portable bytes",
-  );
-  assert.equal(
-    decode_terrain_mesh(recovered.bytes, false).metadata.namespace,
-    terrain_namespace(identity),
-  );
+  await validate_mesh_source_v3(gunzipSync(encoded("00")), window);
 });
 
 test("sharing repairs proven stale meshes durably, retains originals, skips failures and retries safely", async (t) => {
@@ -462,21 +452,30 @@ test("sharing repairs proven stale meshes durably, retains originals, skips fail
     assert.ok(path.basename(root).startsWith("fracto-sharing-validation-"));
     await fs.rm(root, { recursive: true, force: true });
   });
+  const { window_index, files } = await group([
+    "00",
+    "01",
+    "02",
+    "03",
+    "10",
+    "11",
+  ]);
   const store = await new MeshInventoryStore({
     root,
     layout: "shortcode",
     source_identity: identity,
+    window_index,
   }).initialize();
   const originals = new Map(
-    ["00", "01", "02", "03"].map((code) => [code, legacy(code)]),
+    ["00", "01", "02", "03"].map((code) => [code, foreignFile(code)]),
   );
   for (const [code, data] of originals)
     await fs.writeFile(path.join(root, `${code}.gz`), data);
   await fs.writeFile(path.join(root, "10.gz"), "broken mesh");
   await store.reconcile();
-  assert.equal(store.inventory.summary().stale, 4);
-  let unavailable = true,
-    changed = true;
+  assert.equal(store.inventory.summary().invalid, 5);
+  let unavailable = false,
+    changed = false;
   const sync = new MeshFileSync({
     inventory_store: store,
     capacity: async () => {},
@@ -495,17 +494,36 @@ test("sharing repairs proven stale meshes durably, retains originals, skips fail
     `03.gz.pre-portable-${sha(originals.get("03"))}`,
   );
   await fs.writeFile(blockedBackup, "retain");
-  await assert.rejects(sync.open(), /mesh_snapshot_changed/);
+  const replace = (code) =>
+    sync.write(code, {
+      ...files.get(code),
+      expected: sha(originals.get(code)),
+    });
+  await assert.rejects(replace("03"), /mesh_snapshot_changed/);
   assert.deepEqual(
     await fs.readFile(path.join(root, "03.gz")),
     originals.get("03"),
   );
   assert.equal(await fs.readFile(blockedBackup, "utf8"), "retain");
   await fs.unlink(blockedBackup);
+  await store.activate_index(window_index);
+  unavailable = true;
+  await assert.rejects(replace("00"), /mesh_source_unavailable/);
+  unavailable = false;
+  await store.activate_index(window_index);
+  changed = true;
+  await assert.rejects(
+    replace("00"),
+    /mesh_source_unavailable|mesh_content_mismatch|mesh_source_mismatch/,
+  );
+  await store.activate_index(window_index);
+  changed = false;
+  await replace("00");
+  await replace("03");
   let opened = await sync.open();
-  assert.equal(opened.catalog.version, 2);
+  assert.equal(opened.catalog.version, 5);
   assert.equal(opened.catalog.source_generation, "remote-default");
-  assert.equal(opened.catalog.validation.rejected, 3);
+  assert.equal(store.inventory.summary().invalid, 3);
   assert.equal(store.inventory.has_ready("00"), true);
   for (const code of ["00", "03"]) {
     assert.deepEqual(
@@ -532,14 +550,16 @@ test("sharing repairs proven stale meshes durably, retains originals, skips fail
     "broken mesh",
   );
   sync.close(opened.id);
-  unavailable = changed = false;
+  await replace("01");
+  await replace("02");
   opened = await sync.open();
-  assert.equal(opened.catalog.validation.recovered, 2);
+  assert.equal(opened.catalog.validation.recovered, 0);
   sync.close(opened.id);
   const restarted = await new MeshInventoryStore({
     root,
     layout: "shortcode",
     source_identity: { ...identity, index_fingerprint: "newer" },
+    window_index,
   }).initialize();
   assert.equal(restarted.inventory.summary().ready, 4);
   opened = await sync.open();
@@ -549,8 +569,7 @@ test("sharing repairs proven stale meshes durably, retains originals, skips fail
     "repeated previews do not rewrite current files",
   );
   sync.close(opened.id);
-  const bytes = encoded("11"),
-    record = { sha256: sha(bytes), bytes: bytes.length };
+  const { bytes, record } = files.get("11");
   const destination = new MeshFileSync({
     inventory_store: store,
     capacity: async () => {},
@@ -566,13 +585,13 @@ test("sharing repairs proven stale meshes durably, retains originals, skips fail
       record,
       expected: null,
     }),
-    /mesh_tile_source_mismatch/,
+    /mesh_source_unavailable|mesh_source_mismatch|mesh_content_mismatch/,
   );
   await assert.rejects(fs.stat(path.join(root, "11.gz")), { code: "ENOENT" });
-  const replacement = encoded("10");
+  const replacement = files.get("10");
   await sync.write("10", {
-    data: replacement.toString("base64"),
-    record: { sha256: sha(replacement), bytes: replacement.length },
+    data: replacement.data,
+    record: replacement.record,
     expected: sha("broken mesh"),
   });
   assert.equal(

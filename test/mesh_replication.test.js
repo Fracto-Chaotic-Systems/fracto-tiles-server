@@ -4,20 +4,22 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
-import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
-import {
-  encode_terrain_mesh,
-  terrain_namespace,
-} from "@fracto/sdk/terrain/Cache.js";
+import { v3Files } from "./v3_files.js";
+import { encode_window_mesh } from "@fracto/sdk/terrain/Cache.js";
 import { MeshFileSync } from "../terrain/Sync.js";
 import { MeshReplication } from "../terrain/Replication.js";
 import { digest } from "../terrain/Publication.js";
 import { source } from "./mesh_lifecycle_helpers.js";
 
 const identity = { source_generation: "replication-tests" };
-const geometry = build_terrain_tile(source);
 async function lab(t, defaults) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "mesh-outbox-"));
+  const files = await v3Files(root, "shortcode", identity, source, [
+    ...Array.from({ length: 8 }, (_, i) => i.toString(4).padStart(2, "0")),
+    "000",
+    "001",
+    ...Array.from({ length: 65 }, (_, i) => i.toString(4).padStart(4, "0")),
+  ]);
   let now = 100,
     store,
     replication;
@@ -26,11 +28,15 @@ async function lab(t, defaults) {
     store = await new MeshInventoryStore({
       root,
       layout: "shortcode",
-      source_identity: identity,
+      ...files.options,
       backend: "sqlite",
     }).initialize();
     replication = new MeshReplication(
-      new MeshFileSync({ inventory_store: store, capacity: async () => {} }),
+      new MeshFileSync({
+        inventory_store: store,
+        read_tile: async () => source,
+        capacity: async () => {},
+      }),
       ["a", "b"],
       null,
       () => now,
@@ -42,14 +48,14 @@ async function lab(t, defaults) {
     await store.close();
     await fs.rm(root, { recursive: true, force: true });
   });
-  const write = async (code, variant = "v1", validated = true) => {
-    const bytes = encode_terrain_mesh(geometry, {
-      short_code: code,
-      namespace: terrain_namespace(identity),
-      source_generation: identity.source_generation,
-      variant,
-    }).compressed;
-    await store.begin(code);
+  const write = async (code, variant = "initial", validated = true) => {
+    const window = await files.read(code);
+    const { compressed: bytes } = encode_window_mesh(window);
+    bytes.writeUInt32LE(
+      parseInt(digest(Buffer.from(variant)).slice(0, 8), 16),
+      4,
+    );
+    await store.begin(code, { ...window.metadata, sha256: digest(bytes) });
     await fs.writeFile(await replication.sync.filename(code, true), bytes);
     await store.observe(code, {
       complete: true,
@@ -66,7 +72,7 @@ const result = (record, status) => ({
 });
 test("local outbox survives restart, retries failed deliveries and fences expired and replaced leases", async (t) => {
   const { r, open, write, advance } = await lab(t);
-  await write("00", "v1", false);
+  await write("00", "initial", false);
   assert.equal(r.claim({ peer: "a" }).records.length, 0);
   await write("01");
   assert.throws(() => r.claim({ peer: "c" }), /invalid_mesh_request/);
@@ -120,7 +126,7 @@ test("incremental import checks identity, limits, receipts, checksum and conflic
   );
   await assert.rejects(
     receive([{ ...files[0], validation: null }]),
-    /invalid_mesh_file/,
+    /mesh_source_mismatch/,
   );
   await assert.rejects(
     receive([{ ...files[0], data: "AAAA" + files[0].data.slice(4) }]),
@@ -144,7 +150,8 @@ test("a claim is bounded and manual sync validations stay local", async (t) => {
   r.store.sync_owner = "manual";
   await write("00");
   r.store.sync_owner = null;
-  for (let i = 1; i <= 9; i++) await write(i.toString(4).padStart(2, "0"));
+  for (let i = 1; i <= 9; i++)
+    await write(i < 8 ? i.toString(4).padStart(2, "0") : ["000", "001"][i - 8]);
   assert.equal(r.claim({ peer: "a" }).records.length, 8);
   assert.equal(r.claim({ peer: "a" }).records.length, 1);
 });

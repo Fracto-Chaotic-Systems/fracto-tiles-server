@@ -1,3 +1,4 @@
+import { v3Files } from "./v3_files.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -7,11 +8,11 @@ import express from "express";
 import { once } from "node:events";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import { mesh_relative_path } from "@fracto/sdk/terrain/Paths.js";
-import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
 import {
-  encode_terrain_mesh,
-  terrain_namespace,
-} from "@fracto/sdk/terrain/Cache.js";
+  fixture_geometry,
+  fixture_file,
+} from "@fracto/sdk/terrain/V3Fixture.js";
+import { terrain_namespace } from "@fracto/sdk/terrain/Cache.js";
 import { read_mesh_file } from "@fracto/sdk/terrain/Storage.js";
 import { MeshFileSync, create_mesh_file_sync_router } from "../terrain/Sync.js";
 import { create_mesh_job_queue } from "../terrain/Queue.js";
@@ -23,9 +24,9 @@ const identity = { source_generation: "mesh-sync-fixture" };
 const source = Array.from({ length: 256 }, () =>
   Array.from({ length: 256 }, () => [2, 42]),
 );
-const geometry = build_terrain_tile(source);
+const geometry = fixture_geometry(source);
 const encoded = (code, variant = "same") =>
-  encode_terrain_mesh(geometry, {
+  fixture_file(geometry, {
     short_code: code,
     namespace: terrain_namespace(identity),
     source_generation: identity.source_generation,
@@ -69,11 +70,10 @@ test("mesh imports reject checksum failures, symlink escapes, and abandoned stor
   try {
     const root = path.join(directory, "meshes"),
       outside = path.join(directory, "outside");
-    const store = await new MeshInventoryStore({
-      root,
-      layout: "shortcode",
-      source_identity: identity,
-    }).initialize();
+    const files = await v3Files(root, "shortcode", identity, source, [
+      "000000",
+    ]);
+    const store = await new MeshInventoryStore(files.options).initialize();
     sync = new MeshFileSync({
       inventory_store: store,
       capacity: async () => {},
@@ -82,7 +82,13 @@ test("mesh imports reject checksum failures, symlink escapes, and abandoned stor
     opened = await sync.open();
     const data = encoded("000000");
     const { createHash } = await import("node:crypto");
+    const { neighbor_mask, window_sha256 } = (await files.read("000000"))
+      .metadata;
     const record = {
+      short_code: "000000",
+      status: "ready",
+      neighbor_mask,
+      window_sha256,
       sha256: createHash("sha256").update(data).digest("hex"),
       bytes: data.length,
     };

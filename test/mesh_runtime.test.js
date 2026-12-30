@@ -24,6 +24,9 @@ function inventory(maximum_level = 7) {
         inv.upsert({
           short_code: code,
           namespace: inv.namespace,
+          neighbor_mask: 0,
+          window_sha256: "b".repeat(64),
+          dependency_current: true,
           compressed_bytes: 100,
           sha256: "a".repeat(64),
         });
@@ -96,6 +99,9 @@ test("runtime mirrors canonical meshes once, falls back from incomplete coverage
     inv.upsert({
       short_code: code,
       namespace: inv.namespace,
+      neighbor_mask: 0,
+      window_sha256: "b".repeat(64),
+      dependency_current: true,
       compressed_bytes: 10,
       sha256: "a".repeat(64),
     });

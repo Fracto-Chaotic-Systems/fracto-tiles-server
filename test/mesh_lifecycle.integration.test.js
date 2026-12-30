@@ -30,14 +30,16 @@ for (const layout of ["level", "shortcode"]) {
               missing_tiles: [],
             },
             cache_root: options.root,
+            window_index: options.window_index,
             mesh_layout: layout,
             source_identity: identity,
             read_tile: async () => {
               source_reads++;
               return source;
             },
-            before_write: (code) => store.begin(code),
-            after_tile: (code) => store.observe(code, { complete: true }),
+            before_write: (code, metadata) => store.begin(code, metadata),
+            after_tile: (code, proof) =>
+              store.observe(code, { complete: true, ...proof }),
           });
         assert.equal((await build()).created, 1);
         const ready = await map_result(request);
@@ -50,7 +52,7 @@ for (const layout of ["level", "shortcode"]) {
         );
         const revision = ready.inventory_revision;
         assert.equal((await build()).reused, 1);
-        assert.equal(source_reads, 1);
+        assert.equal(source_reads, 4);
         assert.equal((await map_result(request)).inventory_revision, revision);
         // Heat-map requests must not scan or read any file after publication.
         const read = fs.readFile,
@@ -65,7 +67,7 @@ for (const layout of ["level", "shortcode"]) {
           fs.readdir = scan;
         }
         await fs.writeFile(filename("00"), "corrupt");
-        assert.equal((await request("/meshes/00")).status, 503);
+        assert.equal((await request("/meshes/00")).status, 409);
         const invalid = await map_result(request);
         assert.ok(invalid.inventory_revision > revision);
         assert.equal(invalid.uncovered_pixel_count, 256);
@@ -84,17 +86,13 @@ for (const layout of ["level", "shortcode"]) {
       });
       const reopened = await reopen_inventory(options);
       assert.deepEqual(reopened.inventory.summary(), store.inventory.summary());
-      const changed_options = {
-        ...options,
-        source_identity: { generation: "next-source" },
-      };
-      const changed = await reopen_inventory(changed_options);
-      await serve_inventory(changed, changed_options, async (request) => {
-        const summary = await (await request("/mesh_inventory")).json();
-        assert.equal(summary.stale, 1);
-        assert.equal((await request("/meshes/00")).status, 409);
-        assert.equal((await map_result(request)).uncovered_pixel_count, 256);
-      });
+      await assert.rejects(
+        reopen_inventory({
+          ...options,
+          source_identity: { source_generation: "next-source" },
+        }),
+        /metadata does not match/,
+      );
     }));
 
   test(`${layout}: destructive index recovery changes the refresh token even when revision and source repeat`, async () =>
@@ -138,7 +136,11 @@ for (const layout of ["level", "shortcode"]) {
         assert.equal(recovered.journal.pending.size, 0);
         await serve_inventory(recovered, options, async (request) => {
           assert.equal((await map_result(request)).uncovered_pixel_count, 0);
-          assert.equal((await request("/meshes/00")).status, 200);
+          assert.equal(
+            (await request("/meshes/00")).status,
+            409,
+            "unverified publication is quarantined until validated",
+          );
         });
       },
     ));

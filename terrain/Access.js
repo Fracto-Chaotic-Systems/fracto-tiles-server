@@ -1,5 +1,47 @@
+// contributors: OpenAI Codex (GPT-6), validated gzip delivery requested by Mike Hall.
+import fs from "node:fs/promises";
+import path from "node:path";
+import {
+  MESH_DIRECTORY,
+  mesh_relative_path,
+} from "@fracto/sdk/terrain/Paths.js";
+import { terrain_namespace } from "@fracto/sdk/terrain/Cache.js";
 import { createHash } from "node:crypto";
 import { read_mesh_file } from "@fracto/sdk/terrain/Storage.js";
+
+const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+async function read_for_delivery(code, store, options) {
+  const inventory = store?.inventory;
+  const source_identity = store?.source_identity ?? options.source_identity;
+  if (store?.v3 && inventory.profile.version === 3) {
+    // A current v3 receipt binds the code, namespace, window and exact gzip
+    // digest. Check it again after I/O before returning any bytes.
+    const record = inventory.get(code);
+    if (
+      record?.status === "ready" &&
+      record.namespace === inventory.namespace &&
+      (!source_identity ||
+        terrain_namespace(source_identity) === inventory.namespace) &&
+      store.is_validated(code, record.sha256)
+    ) {
+      const file = mesh_relative_path(code, options.layout);
+      const compressed = await fs.readFile(
+        path.join(options.root ?? MESH_DIRECTORY, file),
+      );
+      const sha = digest(compressed);
+      if (sha !== record.sha256)
+        throw Object.assign(new Error("Mesh changed"), { code: "MESH_STALE" });
+      return { compressed, sha };
+    }
+  }
+  const { compressed } = await read_mesh_file(code, {
+    ...options,
+    ...(store && { inventory, source_identity }),
+    include_attributes: false,
+  });
+  return { compressed, sha: digest(compressed) };
+}
 
 /** Meshes are prebuilt; reads never trigger generation or numerical downloads. */
 export function create_mesh_handler(options = {}) {
@@ -25,18 +67,11 @@ export function create_mesh_handler(options = {}) {
     if (!matches())
       return res.status(409).json({ error: "Mesh inventory changed" });
     try {
-      const { compressed } = await read_mesh_file(req.params.short_code, {
-        ...storage_options,
-        ...(inventory_store && {
-          inventory: inventory_store.inventory,
-          source_identity:
-            inventory_store.source_identity ?? storage_options.source_identity,
-        }),
-        include_attributes: false,
-      });
-      // A validated read of the exact indexed bytes needs no writer queue slot.
-      // Changed, missing or invalid files still go through normal observation.
-      const sha = createHash("sha256").update(compressed).digest("hex");
+      const { compressed, sha } = await read_for_delivery(
+        req.params.short_code,
+        inventory_store,
+        storage_options,
+      );
       const record = inventory_store?.inventory?.get?.(req.params.short_code);
       if (record?.status !== "ready" || record.sha256 !== sha)
         await inventory_store?.observe(req.params.short_code);

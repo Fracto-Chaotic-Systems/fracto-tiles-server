@@ -2,7 +2,6 @@ import {
   ProductionMetrics,
   monitorProduction,
 } from "../terrain/ProductionMetrics.js";
-import { freshRequest, freshStore } from "../terrain/FreshStore.js";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -18,9 +17,9 @@ import express from "express";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import { build_browser_mesh } from "@fracto/sdk/terrain/BrowserMesh.js";
 import { cache_terrain_plan } from "@fracto/sdk/terrain/Cache.js";
-import { decode_terrain_gzip_v2 } from "@fracto/sdk/terrain/MeshV2.js";
-import { window_layout } from "@fracto/sdk/terrain/Window.js";
-import { TERRAIN_MESH_PROFILE_V2 } from "@fracto/sdk/terrain/Profile.js";
+import { decode_terrain_gzip_v3 } from "@fracto/sdk/terrain/MeshV3.js";
+import { window_layout, tone_layout_v3 } from "@fracto/sdk/terrain/Window.js";
+import { TERRAIN_MESH_PROFILE_V3 } from "@fracto/sdk/terrain/Profile.js";
 import { create_mesh_file_sync_router, MeshFileSync } from "../terrain/Sync.js";
 import { MeshReplication } from "../terrain/Replication.js";
 import { Production } from "../terrain/Production.js";
@@ -35,6 +34,10 @@ const canonical = (raw) => {
   return bytes;
 };
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const snapshotFor = (codes) =>
+  new Map(
+    [...codes].map((code) => [code, sha(JSON.stringify(read_tile(code)))]),
+  );
 const source = Array.from({ length: 256 }, (_, x) =>
   Array.from({ length: 256 }, (_, y) =>
     (x + y) % 53 ? [x % 7, (x * 7 + y) % 509] : null,
@@ -63,8 +66,12 @@ async function fixture(
     layout: "shortcode",
     source_identity: { source_generation: "test" },
     backend: "sqlite",
-    window_index: index,
+    window_index: new Map(
+      [...index].map((code) => [code, sha(JSON.stringify(read_tile(code)))]),
+    ),
   }).initialize();
+  store.operator = true;
+  store.flight = true;
   const sync = new MeshFileSync({ inventory_store: store, read_tile: read });
   const production = new Production(sync, { localDelay: 0, ...options });
   if (!automatic) clearInterval(production.repairs.timer);
@@ -113,14 +120,14 @@ test("work negotiation, unique sources, verified canonical publication and exact
     assert.equal((await request(route)).status, 409);
     assert.equal(p.leases.size, 0);
   }
-  const task = await (await request("claim?work_version=2")).json();
-  assert.equal(task.work_version, 2);
-  assert.deepEqual(task.profile, TERRAIN_MESH_PROFILE_V2);
+  const task = await (await request("claim?work_version=3")).json();
+  assert.equal(task.work_version, 3);
+  assert.deepEqual(task.profile, TERRAIN_MESH_PROFILE_V3);
   const text = await (await request(task.token + "/source", "GET")).text();
   assert.equal(task.source_bytes, Buffer.byteLength(text));
   const payload = JSON.parse(text);
   assert.deepEqual(Object.keys(payload.tiles), ["02", "03"]);
-  assert.equal(payload.metadata.slots[7].mirror_y, true);
+  assert.equal(payload.metadata.slots[17].mirror_y, true);
   const build = () =>
     build_browser_mesh(payload, task.metadata, {
       digest: (b) => createHash("sha256").update(b).digest(),
@@ -130,7 +137,7 @@ test("work negotiation, unique sources, verified canonical publication and exact
   assert.equal(result.geometry.positions.length, 257 * 257 * 3);
   assert.equal(
     p.get(task.job_id).boundary_policy,
-    TERRAIN_MESH_PROFILE_V2.boundary_policy,
+    TERRAIN_MESH_PROFILE_V3.boundary_policy,
   );
   assert.equal(result.submitted_sha256, sha(Buffer.from(result.compressed)));
   assert.equal(result.window_sha256, task.window_sha256);
@@ -186,7 +193,7 @@ test("work negotiation, unique sources, verified canonical publication and exact
   assert.equal((await upload(stored)).status, 409);
   assert.equal(p.active.created, 1);
   await p.tick();
-  await store.activate_index(new Set(["02"]));
+  await store.activate_index(snapshotFor(new Set(["02"])));
   assert.equal((await upload(submitted)).status, 409);
 });
 
@@ -224,7 +231,7 @@ test("expired browser attempts fall back locally with identical bytes to standal
       source_identity: store.source_identity,
       cache_root,
       mesh_layout: "shortcode",
-      window_index: index,
+      window_index: snapshotFor(index),
       read_tile,
     });
   assert.equal((await cache(pair)).created, 1);
@@ -272,7 +279,7 @@ test("expired browser attempts fall back locally with identical bytes to standal
     assert.equal(job.status, "completed", JSON.stringify(job));
     assert.equal(job.preview_sha256, sha(expected));
     assert.equal(job.namespace, workerFixture.store.inventory.namespace);
-    assert.equal(job.boundary_policy, TERRAIN_MESH_PROFILE_V2.boundary_policy);
+    assert.equal(job.boundary_policy, TERRAIN_MESH_PROFILE_V3.boundary_policy);
     return job;
   }
   assert.equal((await run()).created, 1);
@@ -285,15 +292,15 @@ test("coverage changes before source delivery and during publication reject stal
   const { production: p, store } = await fixture(t);
   p.enqueue(plan("02"));
   const first = await p.claim("a");
-  await store.activate_index(new Set(["02"]));
-  assert.throws(() => p.check(first.token, "a"), /window_mismatch/);
+  await store.activate_index(snapshotFor(new Set(["02"])));
+  assert.throws(() => p.check(first.token, "a"), /inactive attempt/);
   const second = await p.claim("b");
   const { compressed } = await build_browser_mesh(
     JSON.parse(p.check(second.token, "b").json),
     second.metadata,
   );
   const submission = p.submit(second.token, "b", Buffer.from(compressed));
-  await store.activate_index(pair);
+  await store.activate_index(snapshotFor(pair));
   await assert.rejects(submission, /window_mismatch/);
   assert.equal(store.journal.pending.size, 0);
   assert.equal(store.inventory.has("02"), false);
@@ -311,34 +318,44 @@ test("indexed read failures are retried and never silently shrink a window", asy
     read: (c) => (missing && c === "03" ? null : read_tile(c)),
   });
   p.enqueue(plan("02"));
-  await assert.rejects(p.claim("a"), /unavailable/);
+  const failure = await p.claim("a");
+  assert.equal(failure.source_failure.source_code, "03");
   assert.equal(p.leases.size, 0);
   missing = false;
   await p.tick();
+  p.enqueue(plan("02"));
+  await p.tick();
   assert.equal(store.inventory.has_ready("02"), true);
   await p.tick();
-  await store.activate_index(new Set(["02"]));
+  await store.activate_index(snapshotFor(new Set(["02"])));
   p.enqueue(plan("02"));
   await p.tick();
   assert.equal(
-    (await decode_terrain_gzip_v2(await file("02"))).metadata.neighbor_mask,
-    64,
+    (await decode_terrain_gzip_v3(await file("02"))).metadata.neighbor_mask,
+    65536,
   );
 });
 
 test("eight disjoint full windows stay within the lease limit and timeout safely", async (t) => {
   const codes = Array.from({ length: 8 }, (_, i) =>
-    [16, 8, 4, 2, 1]
+    [32, 16, 8, 4, 2, 1]
       .map(
         (bit) =>
-          Number(Boolean((1 + i * 3) & bit)) + 2 * Number(Boolean(4 & bit)),
+          Number(Boolean((2 + i * 5) & bit)) + 2 * Number(Boolean(4 & bit)),
       )
       .join(""),
   );
   let reads = 0,
     now = 0;
   const { production: p } = await fixture(t, {
-    index: { has: () => true },
+    index: new Set(
+      codes.flatMap((code) => [
+        code,
+        ...tone_layout_v3(code)
+          .slots.filter(Boolean)
+          .map((s) => s.short_code),
+      ]),
+    ),
     read: () => {
       reads++;
       return source;
@@ -349,11 +366,11 @@ test("eight disjoint full windows stay within the lease limit and timeout safely
   const before = process.memoryUsage().rss;
   const tasks = await Promise.all(codes.map((c) => p.claim(c)));
   const rss = process.memoryUsage().rss - before;
-  assert.equal(reads, 72);
+  assert.equal(reads, 200);
   assert.equal(p.leases.size, 8);
   assert.equal(await p.claim("ninth"), null);
   for (const task of tasks) {
-    assert.equal(task.neighbor_mask, 255);
+    assert.equal(task.neighbor_mask, 0xffffff);
     assert.equal(
       task.source_bytes,
       Buffer.byteLength(p.leases.get(task.token).json),
@@ -415,7 +432,7 @@ test("neighbour addition and removal repair outside targets, change the ETag, ru
     });
     assert.equal(response.status, 200);
     const etag = response.headers.get("etag");
-    const mesh = await decode_terrain_gzip_v2(
+    const mesh = await decode_terrain_gzip_v3(
       Buffer.from(await response.arrayBuffer()),
     );
     const manifest = plan_runtime_terrain(
@@ -434,8 +451,20 @@ test("neighbour addition and removal repair outside targets, change the ETag, ru
     return { etag, digest: tile.sha256, mesh };
   }
   const before = await view();
-  await store.activate_index(pair, ["03"]);
-  await store.activate_index(pair, ["03"]);
+  await store.activate_index(
+    new Map([
+      ["02", sha(JSON.stringify(source))],
+      ["03", sha(JSON.stringify(distant))],
+    ]),
+    ["03"],
+  );
+  await store.activate_index(
+    new Map([
+      ["02", sha(JSON.stringify(source))],
+      ["03", sha(JSON.stringify(distant))],
+    ]),
+    ["03"],
+  );
   assert.equal(p.overview().repairs.total, 1);
   assert.equal((await fetch(url)).status, 409);
   assert.equal(p.targets.config.targets.length, 0);
@@ -451,7 +480,7 @@ test("neighbour addition and removal repair outside targets, change the ETag, ru
   assert.deepEqual(before.mesh.validity, after.mesh.validity);
   assert.deepEqual(before.mesh.heights, after.mesh.heights);
   assert.notDeepEqual(before.mesh.tones, after.mesh.tones);
-  await store.activate_index(single, ["03"]);
+  await store.activate_index(snapshotFor(single), ["03"]);
   p.repairs.run();
   await finishLocal(p);
   assert.equal((await view(after)).etag, before.etag);
@@ -471,13 +500,16 @@ test("repair queue obeys assignment, pause, pending intents, removed centres and
   await finishLocal(p);
   await p.targets.prepare();
   assert.equal(p.targets.run.total, 0);
-  await store.activate_index(pair);
+  await store.activate_index(snapshotFor(pair));
   assert.equal(p.targets.run, null);
   await p.targets.prepare();
-  assert.equal(p.targets.run.total, 1);
-  assert.equal(
-    [...p.targets.scan()].filter(Boolean)[0].tiles[0].short_code,
-    "02",
+  assert.equal(p.targets.run.total, 2);
+  assert.deepEqual(
+    [...p.targets.scan()]
+      .filter(Boolean)
+      .flatMap((r) => r.tiles.map((t) => t.short_code))
+      .sort(),
+    ["02", "03"],
   );
   store.levelPolicy = { permits: () => false };
   assert.equal(p.repairs.run(), undefined);
@@ -490,10 +522,10 @@ test("repair queue obeys assignment, pause, pending intents, removed centres and
   assert.equal(p.repairs.run(), undefined);
   assert.equal(p.repairs.view().blocked, "pending_publication");
   await store.recover_pending();
-  await store.activate_index(new Set(["03"]));
+  await store.activate_index(snapshotFor(new Set(["03"])));
   assert.equal(p.repairs.run(), undefined);
   assert.equal(p.repairs.view().deferred[0].reason, "centre_missing");
-  await store.activate_index(pair);
+  await store.activate_index(snapshotFor(pair));
   await p.targets.discover();
   assert.equal(p.active.plan.repair, true);
   p.targets.change({ action: "pause", revision: 2 });
@@ -510,10 +542,11 @@ test("blocked repair backs off durably, resumes a leased job and detects an exte
   const options = { now: () => now, localDelay: 0 };
   const f = await fixture(t, { index: single, read, options });
   const { production: p, root } = f;
+  f.store.operator = false;
   p.enqueue(plan("02"));
   await finishLocal(p);
   const original = await f.file("02");
-  await f.store.activate_index(pair);
+  await f.store.activate_index(snapshotFor(pair));
   p.repairs.run();
   await finishLocal(p);
   assert.equal(p.repairs.view().deferred[0].reason, "source_missing");
@@ -525,7 +558,7 @@ test("blocked repair backs off durably, resumes a leased job and detects an exte
       layout: "shortcode",
       source_identity: { source_generation: "test" },
       backend: "sqlite",
-      window_index: pair,
+      window_index: snapshotFor(pair),
     }).initialize();
     const next = new Production(
       new MeshFileSync({ inventory_store: store, read_tile: read }),
@@ -576,7 +609,7 @@ test("idle scheduler dispatches without browser attendance and keeps migration f
   });
   p.enqueue(plan("02"));
   await finishLocal(p);
-  await store.activate_index(pair);
+  await store.activate_index(snapshotFor(pair));
   const original = store.inventory.get("02");
   const foreign = {
     ...original,
@@ -629,8 +662,9 @@ test("an explicit migration pass resumes after the last verified file without cl
     layout: "shortcode",
     source_identity: { source_generation: "test" },
     backend: "sqlite",
-    window_index: pair,
+    window_index: snapshotFor(pair),
   }).initialize();
+  resumed.flight = true;
   const q = new Production(
     new MeshFileSync({ inventory_store: resumed, read_tile }),
   );
@@ -668,7 +702,7 @@ test("a pause during repair publication preserves the original and the repair qu
   p.enqueue(plan("02"));
   await finishLocal(p);
   const before = await file("02");
-  await store.activate_index(pair);
+  await store.activate_index(snapshotFor(pair));
   p.repairs.run();
   const task = await p.claim("browser");
   const result = await build_browser_mesh(
@@ -699,7 +733,7 @@ test("a repair crossing another activation discards its stale lease and leaves t
   p.enqueue(plan("02"));
   await finishLocal(p);
   const original = await file("02");
-  await store.activate_index(pair);
+  await store.activate_index(snapshotFor(pair));
   p.repairs.run();
   const task = await p.claim("browser");
   const result = await build_browser_mesh(
@@ -711,277 +745,15 @@ test("a repair crossing another activation discards its stale lease and leaves t
     "browser",
     Buffer.from(result.compressed),
   );
-  await store.activate_index(single);
+  await store.activate_index(snapshotFor(single));
   await assert.rejects(submit, /window_mismatch/);
   await finishLocal(p);
   assert.deepEqual(await file("02"), original);
   assert.equal(p.repairs.view().total, 0);
 });
 
-test("fresh release isolates legacy data, requires enrollment, and audits just the completed level", (t) =>
-  exerciseFresh(t, false));
-test("M3 adds one audited level atomically and preserves earlier meshes across restart", (t) =>
-  exerciseFresh(t, true));
-async function exerciseFresh(t, staged) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "fresh-test-"));
-  const legacy = path.join(dir, "meshes"),
-    source = { source_generation: "test" };
-  const openLegacy = () =>
-    new MeshInventoryStore({
-      root: legacy,
-      backend: "sqlite",
-      source_identity: source,
-    }).initialize();
-  const previous = await openLegacy();
-  const oldSummary = previous.inventory.summary();
-  previous.journal.meta.set("rollback-test", "v1");
-  await previous.close();
-  const original = sha(
-    await fs.readFile(path.join(legacy, "inventory.sqlite")),
-  );
-  const getLevel = (n) => ({
-    columns: [
-      {
-        left: 0,
-        tiles: (n === 3 ? ["030", "031"] : ["0300"]).map((short_code) => ({
-          short_code,
-          bottom: 0,
-        })),
-      },
-    ],
-  });
-  const flag = "mesh-v2=" + "a".repeat(64) + (staged ? ":3:3" : ":3:4");
-  assert.equal(freshRequest([]), null);
-  assert.throws(() => freshRequest(["--" + flag, "--init-" + flag]));
-  assert.throws(() => freshRequest(["--" + flag.replace(":3:", ":2:")]));
-  const roster = path.join(dir, "members.json");
-  assert.throws(() => freshRequest(["--" + flag]), /roster/);
-  const init = freshRequest(["--init-" + flag]),
-    open = freshRequest(["--" + flag, "--mesh-roster=" + roster]);
-  const launch = (request, identity = source, data = getLevel) =>
-    freshStore(request, identity, data, legacy);
-  let store;
-  t.after(async () => {
-    if (store?.journal.db.isOpen) await store.close();
-    await fs.rm(dir, { recursive: true, force: true });
-  });
-  await assert.rejects(launch(open));
-  store = await launch(init);
-  const id = store.levelPolicy.id;
-  const receipt = { ...store.fresh, server: id, paused: true };
-  assert.deepEqual(store.levelPolicy.levels, []);
-  assert.equal(store.inventory.summary().total, 0);
-  await store.close();
-  await assert.rejects(launch(init), { code: "EEXIST" });
-  await assert.rejects(launch({ ...open, release: "b".repeat(64) }), /changed/);
-  await assert.rejects(launch(open, { source_generation: "other" }), /changed/);
-  await assert.rejects(
-    launch(open, source, () => ({ columns: [] })),
-    /No indexed/,
-  );
-  const list = (entries) => fs.writeFile(roster, JSON.stringify(entries));
-  await list([receipt, { ...receipt, server: "other", source: "changed" }]);
-  await assert.rejects(launch(open), /roster/);
-  await list([receipt, receipt]);
-  await assert.rejects(launch(open), /membership/);
-  await list([{ ...receipt, server: "other" }]);
-  await assert.rejects(launch(open), /excludes/);
-  await list([receipt]);
-  store = await launch(open);
-  assert.equal(store.levelPolicy.id, id);
-  let changed = false;
-  const p = new Production(
-    new MeshFileSync({
-      inventory_store: store,
-      read_tile: () => (changed ? other : read_tile("02")),
-    }),
-    { localDelay: 0 },
-  );
-  const policy = store.levelPolicy;
-  assert.equal(p.targets.config.paused, true);
-  assert.deepEqual(
-    p.targets.config.targets.map((t) => [t.first, t.last]),
-    [[3, 3]],
-  );
-  assert.throws(() => p.enqueue(plan("030")), /assigned/);
-  // Simulate a grant from the existing membership controller.
-  const group_id = policy.state.group_id;
-  const membership_revision = "r1";
-  assert.throws(
-    () =>
-      policy.apply({
-        action: "configure",
-        group_id,
-        members: [id, "other"],
-        membership_revision,
-        peer_revision: "p1",
-      }),
-    /membership/,
-  );
-  policy.apply({
-    action: "configure",
-    group_id,
-    members: [id],
-    membership_revision,
-    peer_revision: "p1",
-  });
-  policy.apply({ action: "activate" });
-  const begin = {
-    action: "begin",
-    expected_revision: policy.state.revision,
-    request_id: "fresh-start",
-    membership_revision,
-  };
-  assert.throws(() => policy.apply({ ...begin, levels: [5] }), /assigned/);
-  if (staged) {
-    assert.deepEqual(store.fresh.counts, { 3: 2 });
-    assert.throws(() => policy.apply({ ...begin, levels: [4] }), /assigned/);
-  }
-  policy.apply({ ...begin, levels: staged ? [3] : [3, 4] });
-  policy.apply({ action: "grant", id: begin.request_id, member: id });
-  policy.apply({ action: "commit", id: begin.request_id });
-  assert.equal(policy.permits(5), false);
-  assert.throws(() => p.enqueue(plan("030")), /paused/);
-  assert.throws(
-    () =>
-      p.targets.change({
-        revision: 0,
-        action: "add",
-        first: 3,
-        last: 5,
-        priority: "first",
-        region: null,
-      }),
-    /range/,
-  );
-  assert.equal((await p.migration.freshAcceptance(3)).passed, false);
-  p.targets.change({ revision: 0, action: "resume" });
-  await assert.rejects(p.migration.freshAcceptance(3), /Pause/);
-  p.enqueue(plan("030", "031"));
-  clearInterval(p.timer);
-  // M3 closes discovery immediately after submitting a single manual job.
-  p.targets.change({ revision: 1, action: "pause" });
-  const post = await http(t, p);
-  assert.equal((await post("audit-level-3")).status, 409);
-  for (let i = 0; p.active && i < 6; i++) await p.tick();
-  assert.equal(p.active, null);
-  assert.equal(p.targets.config.paused, true);
-  const { streams, coverage } = p.overview().performance;
-  const local = streams.find((s) => s.worker === "local");
-  assert.equal(local.created, 2);
-  for (const k of [
-    "compute_wait_ms",
-    "build_ms",
-    "gzip_ms",
-    "window_ms",
-    "commit_ms",
-    "publish_ms",
-  ])
-    assert.equal(local.timings[k].n, 2);
-  assert.equal(coverage[0].minutes, 0);
-  if (staged) assert.equal(coverage.length, 1);
-  else assert.equal(coverage[1].minutes, null);
-  const request = (route, level) =>
-    post(route, "POST", JSON.stringify({ level }), "application/json");
-  if (staged) {
-    assert.equal((await request("probe", 4)).status, 409);
-    assert.equal((await request("audit", 4)).status, 400);
-  }
-  const response = await post("audit-level-3");
-  assert.equal(response.status, 200);
-  const report = await response.json();
-  assert.equal(report.level, 3);
-  assert.equal(report.passed, true, JSON.stringify(report.issues));
-  assert.ok(report.levels[0].edges.compared);
-  assert.equal(report.retired, false);
-  if (staged) {
-    const prior = store.inventory.get("030").sha256;
-    assert.equal((await request("probe", 5)).status, 400);
-    const index = await (await post("next-index", "GET")).json();
-    assert.equal(index.level, 4);
-    const proof = await (await request("probe", 4)).json();
-    assert.equal(proof.coverage, index.coverage);
-    const file = path.join(dir, "level-4.json");
-    await fs.writeFile(
-      file,
-      JSON.stringify({ members: [id], proof: { ...proof, windows: "bad" } }),
-    );
-    assert.equal((await request("admit", 4)).status, 409);
-    assert.equal(store.fresh.last, 3);
-    await fs.writeFile(file, JSON.stringify({ members: [id], proof }));
-    // Interrupt the second write: the point-in-time scope and queue must roll back together.
-    const set = p.targets.state.set;
-    p.targets.state.set = () => {
-      throw Error("injected target write failure");
-    };
-    try {
-      assert.equal((await request("admit", 4)).status, 503);
-      assert.equal(store.journal.meta.has("flight-levels"), false);
-      assert.equal(store.window_index.has("0300"), false);
-      assert.equal(p.targets.config.targets[0].first, 3);
-    } finally {
-      p.targets.state.set = set;
-    }
-    assert.equal((await request("admit", 4)).status, 200);
-    assert.equal(store.fresh.last, 4);
-    assert.equal(p.targets.config.paused, true);
-    assert.equal(p.targets.config.targets[0].first, 4);
-    assert.equal(policy.permits(4), false);
-    assert.equal(store.inventory.get("030").sha256, prior);
-    assert.equal((await request("admit", 4)).status, 400);
-    const next = {
-      ...begin,
-      expected_revision: policy.state.revision,
-      request_id: "grant4",
-      levels: [3, 4],
-    };
-    policy.apply(next);
-    policy.apply({ action: "grant", id: next.request_id, member: id });
-    policy.apply({ action: "commit", id: next.request_id });
-    assert.equal((await request("verify-windows", 4)).status, 200);
-    changed = true;
-    assert.equal((await request("verify-windows", 4)).status, 409);
-    changed = false;
-    p.targets.change({ revision: 3, action: "resume" });
-    assert.equal((await request("flight-batch", 4)).status, 200);
-    clearInterval(p.timer);
-    p.targets.change({ revision: 4, action: "pause" });
-    for (let i = 0; p.active && i < 6; i++) await p.tick();
-    const audit = await (await request("audit", 4)).json();
-    assert.equal(audit.passed, true, JSON.stringify(audit));
-    assert.equal(store.inventory.get("030").sha256, prior);
-  } else assert.equal((await p.migration.freshAcceptance(4)).passed, false);
-  changed = true;
-  assert.equal((await p.migration.freshAcceptance(3)).passed, false);
-  await store.close();
-  await list([receipt, { ...receipt, server: "added" }]);
-  await assert.rejects(launch(open), /changed/);
-  await list([receipt]);
-  if (staged)
-    await assert.rejects(
-      launch(open, source, (n) =>
-        n === 4
-          ? { columns: [{ tiles: [{ short_code: "0301" }] }] }
-          : getLevel(n),
-      ),
-      /coverage changed/,
-    );
-  store = await launch(open);
-  assert.equal(store.inventory.summary().ready, staged ? 3 : 2);
-  assert.equal(store.fresh.last, 4);
-  assert.equal(store.levelPolicy.id, id);
-  assert.equal(store.journal.meta.has("rollback-test"), false);
-  await store.close();
-  assert.equal(
-    sha(await fs.readFile(path.join(legacy, "inventory.sqlite"))),
-    original,
-  );
-  store = await openLegacy();
-  assert.equal(store.journal.meta.get("rollback-test"), "v1");
-  assert.deepEqual(store.inventory.summary(), oldSummary);
-  assert.equal(store.inventory.windowed, false);
-}
-
+// Paired activation, witness restart, level admission and replication are
+// exercised against the v3 launch protocol in mesh_fresh_v3.test.js.
 test("bounded metrics roll over, separate workers, and forecast only with evidence", () => {
   let now = 0;
   const m = new ProductionMetrics(() => now),
@@ -1026,7 +798,7 @@ test("capacity failure stops publication and persists discovery pause", async (t
   assert.ok(p.overview().performance.resources.free >= 0);
 });
 
-test("tiles entry point initializes once without opening the legacy mesh tree or serving", async (t) => {
+test("tiles entry point rejects obsolete initialization without opening a mesh tree", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "fresh-cli-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const env = {
@@ -1067,314 +839,14 @@ test("tiles entry point initializes once without opening the legacy mesh tree or
   const init = () =>
     run("index.js", "--init-mesh-v2=" + "b".repeat(64) + ":3:3");
   const result = init();
-  assert.equal(result.status, 0, result.stderr);
-  const evidence = JSON.parse(result.stdout.trim().split("\n").at(-1));
-  assert.equal(evidence.paused, true);
-  assert.match(evidence.namespace, /^[0-9a-f]{32}$/);
-  assert.equal(evidence.missing_roots.length, 31);
-  assert.ok(!evidence.missing_roots.includes("030"));
-  assert.deepEqual(evidence.counts, { 3: 1 });
-  assert.match(init().stderr, /EEXIST/);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /invalid-v3-launch/);
+  await assert.rejects(fs.access(path.join(root, "meshes-v3")), {
+    code: "ENOENT",
+  });
   await assert.rejects(fs.access(path.join(root, "meshes")), {
     code: "ENOENT",
   });
-});
-
-test("unassigned M3 witness admits matching levels with no output and checks every admission on restart", async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "flight-witness-"));
-  const legacy = path.join(dir, "meshes"),
-    roster = path.join(dir, "roster.json");
-  const base = { first: 3, last: 3, release: "a".repeat(64) };
-  let store;
-  t.after(async () => {
-    if (store?.journal.db.isOpen) await store.close();
-    await fs.rm(dir, { recursive: true, force: true });
-  });
-  const index = { 3: ["031", "030"], 4: ["0300", "0301"], 5: ["03000"] };
-  const launch = (init) =>
-    freshStore(
-      { ...base, init, roster },
-      { source_generation: "test" },
-      (n) => {
-        assert.ok(index[n], "unadmitted higher levels are never read");
-        return {
-          columns: [{ tiles: index[n].map((short_code) => ({ short_code })) }],
-        };
-      },
-      legacy,
-    );
-  store = await launch(true);
-  const id = store.levelPolicy.id,
-    members = [id, "owner"].sort();
-  const entry = { ...store.fresh, paused: true };
-  await fs.writeFile(
-    roster,
-    JSON.stringify([
-      { ...entry, server: "owner" },
-      { ...entry, server: id },
-    ]),
-  );
-  await store.close();
-  index[3].reverse();
-  store = await launch(false);
-  const p = new Production(
-    new MeshFileSync({ inventory_store: store, read_tile: () => source }),
-  );
-  const policy = store.levelPolicy;
-  policy.apply({
-    action: "configure",
-    group_id: policy.state.group_id,
-    members,
-    membership_revision: "r",
-    peer_revision: "p",
-  });
-  policy.apply({ action: "activate" });
-  const request = await http(t, p);
-  for (const level of [4, 5]) {
-    const body = JSON.stringify({ level });
-    const proof = await (
-      await request("probe", "POST", body, "application/json")
-    ).json();
-    assert.equal(proof.count, index[level].length);
-    await fs.writeFile(
-      path.join(dir, "level-" + level + ".json"),
-      JSON.stringify({ proof, members }),
-    );
-    const result = await request("admit", "POST", body, "application/json");
-    assert.equal(result.status, 200);
-    assert.deepEqual(policy.levels, []);
-    assert.equal(store.inventory.summary().total, 0);
-    assert.equal(p.targets.config.paused, true);
-  }
-  await store.close();
-  index[4].reverse();
-  store = await launch(false);
-  assert.deepEqual(store.fresh.counts, { 3: 2, 4: 2, 5: 1 });
-  await store.close();
-  index[4][0] = "0310";
-  await assert.rejects(launch(false), /coverage changed/);
-});
-
-test("paired flight backfills validated roots, resumes lost acknowledgements and streams new commits while the witness stays paused", async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "flight-replication-"));
-  const roster = path.join(dir, "roster.json");
-  const release = "a".repeat(64),
-    group_id = "flight-" + release;
-  const stores = [];
-  t.after(async () => {
-    for (const s of stores) if (s.journal.db.isOpen) await s.close();
-    await fs.rm(dir, { recursive: true, force: true });
-  });
-  const open = async (name, init = false) => {
-    const s = await freshStore(
-      { init, release, first: 3, last: 3, roster },
-      { source_generation: "test" },
-      () => ({
-        columns: [
-          { tiles: ["030", "031"].map((short_code) => ({ short_code })) },
-        ],
-      }),
-      path.join(dir, name),
-    );
-    stores.push(s);
-    return s;
-  };
-  const receipts = [];
-  const prior = process.env.FRACTO_MESH_GROUP_ID;
-  try {
-    process.env.FRACTO_MESH_GROUP_ID = group_id;
-    for (const name of ["owner", "witness"]) {
-      const s = await open(name, true);
-      receipts.push({ ...s.fresh, paused: true, server: s.levelPolicy.id });
-      await s.close();
-    }
-  } finally {
-    if (prior === undefined) delete process.env.FRACTO_MESH_GROUP_ID;
-    else process.env.FRACTO_MESH_GROUP_ID = prior;
-  }
-  await fs.writeFile(roster, JSON.stringify(receipts));
-  const members = receipts.map((r) => r.server).sort();
-  const membership_revision = "r";
-  async function boot(name) {
-    const store = await open(name);
-    const policy = store.levelPolicy;
-    policy.apply({
-      action: "configure",
-      members,
-      group_id,
-      membership_revision,
-      peer_revision: "p",
-    });
-    policy.apply({ action: "activate" });
-    const p = new Production(
-      new MeshFileSync({ inventory_store: store, read_tile }),
-      { localDelay: 0 },
-    );
-    clearInterval(p.repairs.timer);
-    t.after(() => clearInterval(p.timer));
-    return { store, policy, p };
-  }
-  let a = await boot("owner");
-  const b = await boot("witness");
-  const {
-    operation: { operation },
-  } = a.policy.apply({
-    action: "begin",
-    levels: [3],
-    expected_revision: a.policy.state.revision,
-    request_id: "flight-test",
-    membership_revision,
-  });
-  for (const { policy } of [a, b]) {
-    policy.apply({ action: "reserve", operation });
-    a.policy.apply({ action: "grant", id: operation.id, member: policy.id });
-  }
-  a.policy.apply({ action: "commit", id: operation.id });
-  for (const { policy } of [a, b])
-    policy.apply({ action: "decision", operation, phase: "committed" });
-  async function produce(code) {
-    const { p } = a;
-    const change = (action) =>
-      p.targets.change({ revision: p.targets.config.revision, action });
-    change("resume");
-    p.enqueue(plan(code));
-    clearInterval(p.timer);
-    change("pause");
-    for (let i = 0; p.active && i < 6; i++) await p.tick();
-    assert.equal(a.store.is_validated(code), true);
-  }
-  const owner = "http://owner",
-    replica = "http://replica";
-  async function mount({ store, policy, p }, peer) {
-    const app = express();
-    const env = {
-      FRACTO_MESH_FLIGHT_MEMBER: policy.id,
-      FRACTO_MESH_REPLICA_MAX_LEVEL: "3",
-      FRACTO_MESH_LEVEL_PEERS: JSON.stringify([peer]),
-      FRACTO_MESH_REPLICATION_PEERS: JSON.stringify([peer]),
-      FRACTO_DATABASE_SYNC_PEERS: JSON.stringify({
-        [peer]: { endpoint: peer, token: "t".repeat(32) },
-      }),
-    };
-    app.use(
-      create_mesh_file_sync_router({
-        inventory_store: store,
-        production: p,
-        read_tile,
-        env,
-      }),
-    );
-    const server = app.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    t.after(() => server.close());
-    return async (route, body = {}, expected = 200) => {
-      const res = await fetch(
-        "http://127.0.0.1:" +
-          server.address().port +
-          "/" +
-          (route.startsWith("/") ? route.slice(1) : "replication/" + route),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ peer, ...body }),
-        },
-      );
-      const text = await res.text();
-      assert.equal(res.status, expected, text.slice(0, 200));
-      if (expected === 200) return JSON.parse(text);
-    };
-  }
-  await produce("030");
-  const receive = await mount(b, owner);
-  let send = await mount(a, replica);
-  await send("/sessions/start", {}, 404);
-  await send("save", {}, 403);
-  await receive("status", { peer: "http://outsider" }, 403);
-  const first = await send("claim");
-  assert.deepEqual(
-    first.records.map((r) => r.short_code),
-    ["030"],
-  );
-  const { identity } = first;
-  await receive(
-    "offer",
-    {
-      ...first,
-      identity: { ...identity, flight: { ...identity.flight, owner: "wrong" } },
-    },
-    409,
-  );
-  await receive(
-    "offer",
-    { ...first, records: [{ ...first.records[0], short_code: "0300" }] },
-    409,
-  );
-  await send("offer", first, 403);
-  await receive("offer", { ...first, peer: "http://outsider" }, 403);
-  b.policy.apply({ action: "hold" });
-  await receive("offer", first, 409);
-  b.policy.apply({ action: "activate" });
-  const offer = await receive("offer", first);
-  assert.equal(offer.results[0].status, "missing");
-  const { files } = await send("read", first);
-  await receive(
-    "receive",
-    {
-      identity,
-      files: [{ ...files[0], data: "AAAA" + files[0].data.slice(4) }],
-    },
-    422,
-  );
-  assert.equal(b.store.inventory.summary().total, 0);
-  await receive(
-    "receive",
-    { identity, files: [{ ...files[0], validation: null }] },
-    422,
-  );
-  const stored = await receive("receive", { identity, files });
-  assert.equal(stored.results[0].status, "stored");
-  assert.ok(b.store.is_validated("030", files[0].record.sha256));
-  assert.equal((await receive("claim")).records.length, 0);
-  // Simulate interrupted delivery before finish and expiry of the lease.
-  await a.store.close();
-  a = await boot("owner");
-  send = await mount(a, replica);
-  assert.deepEqual((await send("claim")).records, []);
-  a.store.journal.db.exec("UPDATE mesh_outbox SET due=0");
-  const retry = await send("claim");
-  const duplicate = await receive("offer", retry);
-  assert.equal(duplicate.results[0].status, "duplicate");
-  await send("finish", { lease: retry.lease, ...duplicate });
-  await produce("031");
-  const next = await send("claim");
-  assert.deepEqual(
-    next.records.map((r) => r.short_code),
-    ["031"],
-  );
-  const receipt = await receive("receive", {
-    identity,
-    ...(await send("read", next)),
-  });
-  assert.equal(receipt.results[0].status, "stored");
-  await send("finish", { lease: next.lease, ...receipt });
-  assert.deepEqual(b.policy.levels, []);
-  assert.equal(b.p.targets.config.paused, true);
-  assert.equal(b.store.inventory.summary().ready, 2);
-  assert.ok((await b.p.migration.freshAcceptance(3)).passed);
-  assert.equal(
-    b.store.journal.db.prepare("SELECT COUNT(*) n FROM mesh_outbox").get().n,
-    0,
-  );
-  await a.store.close();
-  a = await boot("owner");
-  send = await mount(a, replica);
-  assert.deepEqual((await send("claim")).records, []);
-  const { stats, settings } = await send("status");
-  assert.equal(settings.direction, "send");
-  assert.equal(stats.stored, 1);
-  assert.equal(stats.duplicates, 1);
-  assert.equal(stats.pending, 0);
-  assert.ok(stats.bytes > 0);
 });
 
 test("v3 source deltas require negotiation and stay inside the leased window", async (t) => {

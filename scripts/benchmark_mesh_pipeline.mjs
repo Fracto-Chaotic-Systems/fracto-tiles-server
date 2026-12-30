@@ -4,13 +4,11 @@ import path from "node:path";
 import os from "node:os";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { decode_terrain_gzip_v2 } from "@fracto/sdk/terrain/MeshV2.js";
+import { decode_terrain_gzip_v3 } from "@fracto/sdk/terrain/MeshV3.js";
 import {
-  TERRAIN_MESH_PROFILE_V2 as v2,
   TERRAIN_MESH_PROFILE_V3 as v3,
 } from "@fracto/sdk/terrain/Profile.js";
 import {
-  create_window_reader,
   create_window_reader_v3,
   tone_layout_v3,
 } from "@fracto/sdk/terrain/Window.js";
@@ -20,8 +18,8 @@ import { MeshReplication } from "../terrain/Replication.js";
 import { compute_mesh } from "../terrain/Compute.js";
 import { ProductionMetrics } from "../terrain/ProductionMetrics.js";
 const [dir, version] = process.argv.slice(2);
-assert.ok(["2", "3"].includes(version));
-const profile = version === "3" ? v3 : v2;
+assert.equal(version, "3");
+const profile = v3;
 const hash = (b) => createHash("sha256").update(b).digest("hex");
 const records = JSON.parse(
   await fs.readFile(path.join(dir, "records.json")),
@@ -55,7 +53,7 @@ for (const { short_code: c, sha256 } of records) {
   const bytes = await fs.readFile(path.join(dir, sha256));
   assert.equal(hash(bytes), sha256);
   const { patterns, iterations, metadata } =
-    await decode_terrain_gzip_v2(bytes);
+    await decode_terrain_gzip_v3(bytes);
   assert.equal(metadata.short_code, c);
   const json = JSON.stringify(
     Array.from({ length: 256 }, (_, x) =>
@@ -100,10 +98,10 @@ if (process.argv.includes("--capacity")) {
   process.exit(0);
 }
 let metrics;
-const read = (version === "3" ? create_window_reader_v3 : create_window_reader)(
+const read = create_window_reader_v3(
   {
     ...options,
-    shared: version === "3",
+    shared: true,
     on_cache: (key) => metrics.count(key),
   },
 );

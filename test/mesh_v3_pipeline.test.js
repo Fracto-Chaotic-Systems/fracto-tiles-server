@@ -1,3 +1,4 @@
+import { createHook } from "node:async_hooks";
 import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 import { MAX_MESH_BYTES } from "../terrain/Sync.js";
@@ -14,7 +15,6 @@ import { gzipSync, gunzipSync } from "node:zlib";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import {
   TERRAIN_MESH_PROFILE_V3 as profile,
-  TERRAIN_MESH_PROFILE_V2 as v2,
 } from "@fracto/sdk/terrain/Profile.js";
 import {
   create_window_reader_v3,
@@ -148,13 +148,13 @@ for (const backend of ["journal", "sqlite"])
       tiles.set("030", tile(10));
       await ctx.restart();
       assert.equal(ctx.store.inventory.has_ready("000"), false);
-      await assert.rejects(
-        new MeshInventoryStore({
+      assert.throws(
+        () => new MeshInventoryStore({
           ...ctx.options,
-          source_identity: { ...identity, terrain_profile: v2 },
+          source_identity: { ...identity, terrain_profile: { version: 2 } },
           window_index: new Set(tiles.keys()),
-        }).initialize(),
-        /metadata/,
+        }),
+        /Unsupported terrain profile/,
       );
       await assert.rejects(
         new MeshInventoryStore({
@@ -171,7 +171,7 @@ test("full, paged and batch transfers bind v3 to the numerical snapshot and reje
     a = await transfer(tiles),
     b = await transfer(tiles, "030");
   assert.equal(sync.identity().version, 5);
-  const other = { ...sync.identity(), version: 4, profile: v2 };
+  const other = { ...sync.identity(), version: 4, profile: { version: 2 } };
   assert.throws(() => compatible_meshes(sync.identity(), other));
   assert.throws(() => compatible_meshes(other, sync.identity()));
   assert.throws(() => check_mesh_record(a.record, 4));
@@ -502,6 +502,58 @@ test("v3 file requests bind the complete inventory generation and namespace", as
     assert.equal(await get({ ...query, [key]: "bad" }), 409);
   assert.equal(await get(query), 200);
   assert.equal(headers["X-Mesh-Profile"], "3");
+});
+
+test("validated GET returns exact gzip without inflation and rejects changed bytes", async (t) => {
+  const { store, sync, tiles, options, root } = await lab(t);
+  const file = await transfer(tiles);
+  await sync.write("000", file);
+  const serve = create_mesh_handler({ ...options, inventory_store: store });
+  const headers = {};
+  const get = () =>
+    serve(
+      { params: { short_code: "000" } },
+      {
+        setHeader: (key, value) => (headers[key] = value),
+        status: (code) => ({ json: () => code }),
+        send: (bytes) => bytes,
+      },
+    );
+  let inflations = 0;
+  const hook = createHook({
+    init(_id, type) {
+      if (type === "ZLIB") inflations++;
+    },
+  });
+  const original = Buffer.from(file.data, "base64");
+  hook.enable();
+  try {
+    assert.deepEqual(await get(), original);
+    assert.equal(inflations, 0);
+    assert.equal(headers.ETag, '"' + hash(original) + '"');
+    assert.equal(headers["Content-Type"], "application/gzip");
+    assert.equal(headers["Content-Encoding"], undefined);
+    const valid = store.is_validated.bind(store);
+    let checks = 0;
+    const proof = t.mock.method(
+      store,
+      "is_validated",
+      (...args) => ++checks === 1 && valid(...args),
+    );
+    assert.equal(await get(), 409);
+    assert.equal(inflations, 0);
+    // Without a receipt the normal decoding path still checks the file.
+    assert.equal(await get(), 409);
+    assert.ok(inflations > 0);
+    proof.mock.restore();
+  } finally {
+    hook.disable();
+  }
+  const changed = Buffer.from(original);
+  changed[changed.length - 1] ^= 1;
+  await fs.writeFile(path.join(root, "000.gz"), changed);
+  assert.equal(await get(), 409);
+  assert.equal(store.is_validated("000"), false);
 });
 
 test("online validation reuses only matching v3 snapshot sources and keeps audits independent", async (t) => {

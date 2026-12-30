@@ -14,7 +14,19 @@ import { create_mesh_job_queue } from "../terrain/Queue.js";
 
 if (process.argv.includes("--serve-fixture")) {
   const options = JSON.parse(process.env.FRACTO_TEST_FIXTURE_OPTIONS || "{}");
+  const source = Array.from({ length: 256 }, () =>
+    Array.from({ length: 256 }, () => [2, 42]),
+  );
+  const digest = createHash("sha256")
+    .update(JSON.stringify(source))
+    .digest("hex");
   const store = await new MeshInventoryStore({
+    window_index: new Map(
+      (options.codes ?? ["01", "03", "112", "113"]).map((code) => [
+        code,
+        digest,
+      ]),
+    ),
     root: options.root,
     ...(options.replica ? { backend: "sqlite" } : {}),
     layout: options.layout,
@@ -66,7 +78,6 @@ if (process.argv.includes("--serve-fixture")) {
       production,
       replicationPeers: new Map(options.replica ? [[options.replica, {}]] : []),
       has_active_jobs: () => Boolean(production?.active),
-      protocol_version: options.paged ? 3 : 2,
       capacity: async () => {},
       read_tile,
     }),

@@ -1,3 +1,5 @@
+import { decode_terrain_mesh_v3 } from "@fracto/sdk/terrain/MeshV3Node.js";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -9,12 +11,11 @@ import {
   terrain_level,
   plan_terrain_tiles,
 } from "@fracto/sdk/terrain/Plan.js";
-import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
 import {
-  encode_terrain_mesh,
-  decode_terrain_mesh,
-  cache_terrain_plan,
-} from "@fracto/sdk/terrain/Cache.js";
+  fixture_geometry,
+  fixture_file,
+} from "@fracto/sdk/terrain/V3Fixture.js";
+import { cache_terrain_plan } from "@fracto/sdk/terrain/Cache.js";
 import { create_terrain_cache_handlers } from "../terrain/Jobs.js";
 
 const record = {
@@ -93,9 +94,9 @@ test("planner accounts for aspect ratio and mirrors negative-imaginary placement
   assert.ok(plan.tiles.some((tile) => tile.instances.length === 2));
 });
 
-test("tile mesh covers full tile bounds, preserves raw color data and normalizes heights", () => {
+test("tile mesh covers full tile bounds, preserves raw color data and normalizes heights", async () => {
   const tile = source_tile();
-  const mesh = build_terrain_tile(tile);
+  const mesh = fixture_geometry(tile);
   assert.equal(mesh.vertex_count, 257 * 257);
   assert.equal(mesh.triangle_count, 2 * 256 * 256);
   assert.ok(mesh.indices instanceof Uint32Array);
@@ -105,18 +106,18 @@ test("tile mesh covers full tile bounds, preserves raw color data and normalizes
   assert.ok(mesh.maximum_height > 0 && mesh.maximum_height <= 1);
   assert.equal(mesh.patterns[256 + 3], tile[3][1][0]);
   assert.equal(mesh.iterations[256 + 3], tile[3][1][1]);
-  const encoded = encode_terrain_mesh(mesh, {
+  const encoded = fixture_file(mesh, {
     short_code: "0133230033",
-    namespace: "test",
+    source_generation: "test",
   });
-  const decoded = decode_terrain_mesh(encoded.compressed);
-  assert.deepEqual(decoded.positions, mesh.positions);
-  assert.deepEqual(decoded.indices, mesh.indices);
+  const decoded = await decode_terrain_mesh_v3(encoded.compressed);
+  assert.deepEqual(decoded.heights, mesh.heights);
+  assert.deepEqual(decoded.validity, mesh.validity);
   assert.deepEqual(decoded.iterations, mesh.iterations);
   assert.equal(decoded.metadata.source_sha256, mesh.source_sha256);
-  assert.throws(() => decode_terrain_mesh(Buffer.from("invalid")));
+  await assert.rejects(decode_terrain_mesh_v3(Buffer.from("invalid")));
   tile[2][2] = null;
-  assert.ok(build_terrain_tile(tile).triangle_count < mesh.triangle_count);
+  assert.ok(fixture_geometry(tile).triangle_count < mesh.triangle_count);
 });
 
 test("cache is reusable across selected entries and rebuilds corrupt files", async () => {
@@ -134,7 +135,15 @@ test("cache is reusable across selected entries and rebuilds corrupt files", asy
     const options = {
       plan,
       cache_root: directory,
-      source_identity: { fingerprint: "test-generation" },
+      window_index: new Map([
+        [
+          plan.tiles[0].short_code,
+          createHash("sha256")
+            .update(JSON.stringify(source_tile()))
+            .digest("hex"),
+        ],
+      ]),
+      source_identity: { source_generation: "test-generation" },
       read_tile: async () => {
         reads++;
         return source_tile();
@@ -149,22 +158,31 @@ test("cache is reusable across selected entries and rebuilds corrupt files", asy
       plan: { ...plan, bailiwick_id: 56 },
     });
     assert.equal(next.reused, 1);
-    assert.equal(reads, 1);
+    // Standalone reuse checks the complete current window against the cached file.
+    assert.equal(reads, 2);
+    await assert.rejects(
+      cache_terrain_plan({
+        ...options,
+        source_identity: { source_generation: "replacement" },
+      }),
+      /metadata does not match/,
+    );
     const replaced = await cache_terrain_plan({
       ...options,
-      source_identity: { fingerprint: "replacement" },
+      cache_root: path.join(directory, "replacement"),
+      source_identity: { source_generation: "replacement" },
     });
     assert.equal(replaced.created, 1);
-    assert.equal(reads, 2);
+    assert.equal(reads, 3);
     const manifest = JSON.parse(
       await fs.readFile(path.join(directory, first.manifest), "utf8"),
     );
     assert.equal(manifest.tiles[0].short_code, plan.tiles[0].short_code);
-    assert.equal(manifest.boundary_policy, "clamp-local-v1");
+    assert.equal(manifest.boundary_policy, "neighbor-halo-v1");
     assert.ok(manifest.summary.compressed_bytes > 0);
     await fs.writeFile(path.join(directory, manifest.tiles[0].file), "corrupt");
     assert.equal((await cache_terrain_plan(options)).created, 1);
-    assert.equal(reads, 3);
+    assert.equal(reads, 4);
   } finally {
     assert.ok(
       path
@@ -180,7 +198,7 @@ test("cache is reusable across selected entries and rebuilds corrupt files", asy
 test("job API verifies selected record, deduplicates active builds and reports progress", async () => {
   const workers = [];
   const handlers = create_terrain_cache_handlers({
-    source_identity: { fingerprint: "test" },
+    source_identity: { source_generation: "test" },
     get_record: async () => record,
     get_codes: () => all_codes(record),
     create_worker: (data) => {

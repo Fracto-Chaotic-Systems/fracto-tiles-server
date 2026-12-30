@@ -1,7 +1,6 @@
 import { REPLICA_TYPE, encodeReplica, decodeReplica } from "@fracto/sdk/terrain/ReplicaFrames.js";
 import { window_fields } from "@fracto/sdk/terrain/Dependencies.js";
 import {
-  WINDOW_SYNC_VERSION,
   WINDOW_SYNC_VERSION_V3,
   check_mesh_record,
 } from "@fracto/sdk/terrain/SyncProtocol.js";
@@ -25,17 +24,13 @@ import {
   mesh_relative_path,
   assert_mesh_capacity,
 } from "@fracto/sdk/terrain/Paths.js";
-import { decode_terrain_mesh } from "@fracto/sdk/terrain/Cache.js";
 import { durable_replace } from "@fracto/sdk/terrain/DurableFile.js";
 import { TERRAIN_MESH_PROFILE } from "@fracto/sdk/terrain/Profile.js";
 import {
-  validate_mesh_envelope,
   accept_peer_mesh,
   validate_window_mesh,
 } from "@fracto/sdk/terrain/Validation.js";
 import {
-  MESH_PEER_VALIDATION,
-  WINDOW_PEER_VALIDATION,
   WINDOW_PEER_VALIDATION_V3,
   mesh_validation_receipt,
   matches_peer_validation,
@@ -43,7 +38,6 @@ import {
 import {
   prepare_sharing_record,
   preserve_original,
-  verify_sharing_mesh,
 } from "./SharingValidation.js";
 import { paged_mesh_router } from "./PagedSync.js";
 import { receive_meshes } from "./Receive.js";
@@ -71,7 +65,6 @@ export class MeshFileSync {
     ttl_ms = 300000,
     read_tile,
     read_tile_bytes,
-    protocol_version = 3,
     publish_file = durable_replace,
   }) {
     Object.assign(this, {
@@ -81,13 +74,9 @@ export class MeshFileSync {
       ttl_ms,
       read_tile,
       read_tile_bytes,
-      protocol_version,
+      protocol_version: WINDOW_SYNC_VERSION_V3,
       publish_file,
     });
-    if (inventory_store.inventory?.windowed)
-      this.protocol_version = inventory_store.v3
-        ? WINDOW_SYNC_VERSION_V3
-        : WINDOW_SYNC_VERSION;
     this.sessions = new Map();
     trace_methods(this, {
       validate: "mesh.validate",
@@ -243,7 +232,6 @@ export class MeshFileSync {
     if (records.length > 500000) throw fail("mesh_catalog_limit", 413);
     const catalog = {
       ...this.identity(),
-      version: this.store.inventory.windowed ? this.protocol_version : 2,
       validation,
       records,
     };
@@ -259,20 +247,8 @@ export class MeshFileSync {
       namespace: this.store.inventory.namespace,
       source_generation: this.store.journal.source_identity?.source_generation,
       profile: this.store.inventory.profile ?? TERRAIN_MESH_PROFILE,
-      ...(this.protocol_version >= 3
-        ? {
-            catalog_modes: ["metadata-v1"],
-            transfer_modes: [
-              "batch-v1",
-              this.store.v3
-                ? WINDOW_PEER_VALIDATION_V3
-                : this.protocol_version === WINDOW_SYNC_VERSION
-                  ? WINDOW_PEER_VALIDATION
-                  : MESH_PEER_VALIDATION,
-              "group-commit-v1",
-            ],
-          }
-        : {}),
+      catalog_modes: ["metadata-v1"],
+      transfer_modes: ["batch-v1", WINDOW_PEER_VALIDATION_V3, "group-commit-v1"],
     };
   }
   async filename(code, create = false) {
@@ -335,10 +311,9 @@ export class MeshFileSync {
     if (data.length > MAX_MESH_BYTES) throw fail("mesh_file_limit", 413);
     if (sha(data) !== expected.sha256 || data.length !== expected.bytes)
       throw fail("mesh_checksum_mismatch", 422);
-    if (this.store.inventory.windowed) {
+    {
       check_mesh_record(expected, this.protocol_version);
       if (
-        (this.store.v3 || validation?.profile?.version === 3) &&
         validation !== undefined &&
         !matches_peer_validation(validation, code, expected, this.identity())
       )
@@ -358,37 +333,9 @@ export class MeshFileSync {
         read_tile: this.read_tile,
         reuse_sources: true,
         peerValidated: flightPeer && this.store.v3 && validation !== undefined,
-        trusted:
-          this.store.is_validated(code, expected.sha256) ||
-          (!this.store.v3 &&
-            matches_peer_validation(
-              validation,
-              code,
-              expected,
-              this.identity(),
-            )),
+        trusted: this.store.is_validated(code, expected.sha256),
       });
     }
-    if (this.store.is_validated(code, expected.sha256)) return;
-    if (
-      this.protocol_version >= 3 &&
-      matches_peer_validation(validation, code, expected, this.identity())
-    ) {
-      validate_mesh_envelope(data, code, this.store.journal.source_identity);
-      return;
-    }
-    let metadata;
-    try {
-      metadata = decode_terrain_mesh(data, false).metadata;
-    } catch {
-      throw fail("invalid_mesh_file", 422);
-    }
-    if (
-      metadata.short_code !== code ||
-      metadata.namespace !== this.store.inventory.namespace
-    )
-      throw fail("mesh_source_mismatch");
-    await verify_sharing_mesh(this, code, data);
   }
   async read(code, record) {
     let bytes;
@@ -403,14 +350,13 @@ export class MeshFileSync {
     }
     return {
       data: bytes.toString("base64"),
-      ...(this.protocol_version >= 3 &&
-      this.store.is_validated(code, record.sha256)
+      ...(this.store.is_validated(code, record.sha256)
         ? { validation: mesh_validation_receipt(code, record, this.identity()) }
         : {}),
     };
   }
   // The caller holds the inventory queue. A matching optimistic token is
-  // insufficient authority to overwrite a different ready v2 mesh.
+  // insufficient authority to overwrite a different ready mesh.
   check_destination(code, current, record) {
     if (!this.store.inventory.windowed) return;
     if (this.store.journal.pending.has(code))

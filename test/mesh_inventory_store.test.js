@@ -6,39 +6,36 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import { mesh_relative_path } from "@fracto/sdk/terrain/Paths.js";
-import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
+import { v3Files } from "./v3_files.js";
 import {
-  encode_terrain_mesh,
   terrain_namespace,
   cache_terrain_plan,
 } from "@fracto/sdk/terrain/Cache.js";
 import { create_mesh_handler } from "../terrain/Access.js";
 import { create_terrain_cache_handlers } from "../terrain/Jobs.js";
 
-const identity = { generation: "persistent-mesh-test" },
+const identity = { source_generation: "persistent-mesh-test" },
   layout = "level";
 const source = Array.from({ length: 256 }, () =>
   Array.from({ length: 256 }, () => [2, 42]),
 );
-const geometry = build_terrain_tile(source);
 const fixture = async (run) => {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), "fracto-mesh-inventory-"),
   );
   const root = path.join(directory, "meshes");
-  const options = { root, layout, source_identity: identity };
-  const write = async (code, source_identity = identity) => {
-    const filename = path.join(root, mesh_relative_path(code, layout));
-    await fs.mkdir(path.dirname(filename), { recursive: true });
-    const { compressed } = encode_terrain_mesh(geometry, {
-      short_code: code,
-      namespace: terrain_namespace(source_identity),
-    });
-    await fs.writeFile(filename, compressed);
-    return filename;
-  };
+  const { options, write, read } = await v3Files(
+    root,
+    layout,
+    identity,
+    source,
+    ["00", "01", "02", "03"],
+  );
+  const metadata = {};
+  for (const code of options.window_index.keys())
+    metadata[code] = (await read(code)).metadata;
   try {
-    await run({ root, options, write });
+    await run({ root, options, write, metadata });
   } finally {
     assert.ok(
       path
@@ -67,7 +64,7 @@ const response = () => ({
 const tick = () => new Promise(setImmediate);
 
 test("journal write failure cannot publish memory changes and requires reopen", async () =>
-  fixture(async ({ options, write }) => {
+  fixture(async ({ options, write, metadata }) => {
     await write("00");
     const store = await new MeshInventoryStore(options).initialize();
     const revision = store.inventory.revision,
@@ -80,22 +77,22 @@ test("journal write failure cannot publish memory changes and requires reopen", 
       return original(...args);
     };
     try {
-      await assert.rejects(store.begin("00"), { code: "EIO" });
+      await assert.rejects(store.begin("00", metadata["00"]), { code: "EIO" });
     } finally {
       fs.open = original;
     }
     assert.equal(store.inventory.revision, revision);
     assert.equal(store.inventory.has_ready("00"), true);
-    await assert.rejects(store.begin("01"), { code: "EIO" });
+    await assert.rejects(store.begin("01", metadata["01"]), { code: "EIO" });
     const reopened = await new MeshInventoryStore(options).initialize();
-    await reopened.begin("00");
+    await reopened.begin("00", metadata["00"]);
     assert.equal(reopened.inventory.has_ready("00"), false);
     await reopened.recover_pending();
     assert.equal(reopened.inventory.has_ready("00"), true);
   }));
 
 test("snapshot publication survives a journal-compaction failure", async () =>
-  fixture(async ({ options, write }) => {
+  fixture(async ({ options, write, metadata }) => {
     const store = await new MeshInventoryStore(options).initialize();
     await write("00");
     await store.observe("00");
@@ -118,17 +115,17 @@ test("snapshot publication survives a journal-compaction failure", async () =>
   }));
 
 test("bootstrap scans real meshes and warm startup restores snapshots without decoding files", async () =>
-  fixture(async ({ root, options, write }) => {
+  fixture(async ({ root, options, write, metadata }) => {
     await write("00");
-    await write("01", { generation: "old" });
+    await write("01", { source_generation: "old" });
     const broken = await write("02");
     await fs.writeFile(broken, "corrupt");
     await fs.mkdir(path.join(root, "manifests"));
     await fs.writeFile(path.join(root, "manifests", "03.gz"), "not a mesh");
     const store = await new MeshInventoryStore(options).initialize();
     assert.equal(store.inventory.summary().ready, 1);
-    assert.equal(store.inventory.summary().stale, 1);
-    assert.equal(store.inventory.summary().invalid, 1);
+    assert.equal(store.inventory.summary().stale, 0);
+    assert.equal(store.inventory.summary().invalid, 2);
     const revision = store.inventory.revision;
     const original = fs.readFile;
     fs.readFile = async (...args) => {
@@ -143,22 +140,23 @@ test("bootstrap scans real meshes and warm startup restores snapshots without de
     } finally {
       fs.readFile = original;
     }
-    const changed = await new MeshInventoryStore({
-      ...options,
-      source_identity: { generation: "new" },
-    }).initialize();
-    assert.equal(changed.inventory.summary().ready, 0);
-    assert.equal(changed.inventory.summary().stale, 2);
+    await assert.rejects(
+      new MeshInventoryStore({
+        ...options,
+        source_identity: { source_generation: "new" },
+      }).initialize(),
+      /metadata does not match/,
+    );
   }));
 
 test("uncheckpointed observations replay, pending publications recover, and absent intents never become ready", async () =>
-  fixture(async ({ options, write }) => {
+  fixture(async ({ options, write, metadata }) => {
     const first = await new MeshInventoryStore(options).initialize();
     await write("00");
     await first.observe("00");
-    await first.begin("01");
+    await first.begin("01", metadata["01"]);
     await write("01"); // publication followed by process loss
-    await first.begin("02"); // process loss before publication
+    await first.begin("02", metadata["02"]); // process loss before publication
     const revision = first.inventory.revision;
     const recovered = await new MeshInventoryStore(options).initialize();
     assert.equal(recovered.inventory.has_ready("00"), true);
@@ -170,7 +168,7 @@ test("uncheckpointed observations replay, pending publications recover, and abse
   }));
 
 test("reconciliation discovers external files, invalidates corruption and removes deletions", async () =>
-  fixture(async ({ options, write }) => {
+  fixture(async ({ options, write, metadata }) => {
     const file = await write("00");
     const store = await new MeshInventoryStore(options).initialize();
     await fs.unlink(file);
@@ -187,7 +185,7 @@ test("reconciliation discovers external files, invalidates corruption and remove
     const revision = warm.inventory.revision;
     await warm.reconcile();
     assert.equal(warm.inventory.revision, revision);
-    await warm.begin("03");
+    await warm.begin("03", metadata["03"]);
     await write("03");
     await warm.reconcile({ force: true });
     assert.equal(warm.inventory.has("03"), false); // do not race an active worker
@@ -196,10 +194,10 @@ test("reconciliation discovers external files, invalidates corruption and remove
   }));
 
 test("torn journals and corrupt snapshots rebuild from authoritative files", async () =>
-  fixture(async ({ root, options, write }) => {
+  fixture(async ({ root, options, write, metadata }) => {
     const file = await write("00");
     const first = await new MeshInventoryStore(options).initialize();
-    await first.begin("01");
+    await first.begin("01", metadata["01"]);
     await write("01");
     await fs.unlink(file);
     await fs.appendFile(
@@ -227,7 +225,7 @@ test("torn journals and corrupt snapshots rebuild from authoritative files", asy
   }));
 
 test("cache hooks publish durable availability and retrieval corrects missing or corrupt observations", async () =>
-  fixture(async ({ options }) => {
+  fixture(async ({ options, metadata }) => {
     const store = await new MeshInventoryStore(options).initialize();
     const plan = {
       bailiwick_id: 55,
@@ -239,17 +237,21 @@ test("cache hooks publish durable availability and retrieval corrects missing or
     const result = await cache_terrain_plan({
       plan,
       cache_root: options.root,
+      window_index: options.window_index,
       mesh_layout: layout,
       source_identity: identity,
       read_tile: async () => source,
-      before_write: (code) => store.begin(code),
-      after_tile: (code) => store.observe(code, { complete: true }),
+      before_write: (code, window) => store.begin(code, window),
+      after_tile: (code, proof) =>
+        store.observe(code, { complete: true, ...proof }),
     });
     assert.equal(result.created, 1);
     assert.equal(store.inventory.has_ready("00"), true);
-    await store.begin("00");
+    const verified = store.inventory.get("00").sha256;
+    assert.ok(store.is_validated("00", verified));
+    await store.begin("00", metadata["00"]);
     assert.equal(store.inventory.has_ready("00"), false);
-    await store.observe("00", { complete: true });
+    await store.observe("00", { complete: true, validated_sha256: verified });
     assert.equal(store.inventory.has_ready("00"), true);
     const handler = create_mesh_handler({ ...options, inventory_store: store });
     const ok = response();
@@ -259,7 +261,7 @@ test("cache hooks publish durable availability and retrieval corrects missing or
     await fs.writeFile(file, "broken");
     const bad = response();
     await handler({ params: { short_code: "00" } }, bad);
-    assert.equal(bad.code, 503);
+    assert.equal(bad.code, 409);
     assert.equal(store.inventory.get("00").status, "invalid");
     await fs.unlink(file);
     const missing = response();

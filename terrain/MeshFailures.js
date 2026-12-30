@@ -115,12 +115,10 @@ export default class MeshFailures {
       row.tile,
       job.id,
       incident ? "source_gap" :
-      this.p.repairs && (state === "held" || job.plan?.repair)
+      state === "held" || job.plan?.repair
         ? "repair_held"
-        : state === "held"
-          ? "legacy_review"
-          : "attempts_exhausted",
-      diagnostic || (this.p.repairs ? "repair_held" : "legacy_review"),
+        : "attempts_exhausted",
+      diagnostic || "repair_held",
       row.attempts,
       at,
       at,

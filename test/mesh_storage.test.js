@@ -10,14 +10,13 @@ import {
   mesh_relative_path,
 } from "@fracto/sdk/terrain/Paths.js";
 import { read_mesh_file } from "@fracto/sdk/terrain/Storage.js";
-import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
+import { fixture_geometry, fixture_file } from "@fracto/sdk/terrain/V3Fixture.js";
 import {
-  encode_terrain_mesh,
   terrain_namespace,
 } from "@fracto/sdk/terrain/Cache.js";
 import { create_mesh_handler } from "../terrain/Access.js";
 
-const identity = { generation: "mesh-test" };
+const identity = { source_generation: "mesh-test" };
 const with_store = async (run) => {
   const temporary = await fs.mkdtemp(
     path.join(os.tmpdir(), "fracto-mesh-storage-"),
@@ -107,9 +106,10 @@ test("stored gzip meshes can be loaded into typed arrays and retrieved without g
     const source = Array.from({ length: 256 }, () =>
       Array.from({ length: 256 }, () => [2, 42]),
     );
-    const mesh = build_terrain_tile(source);
-    const { compressed } = encode_terrain_mesh(mesh, {
+    const mesh = fixture_geometry(source);
+    const { compressed } = fixture_file(mesh, {
       short_code,
+      ...identity,
       namespace: terrain_namespace(identity),
       bounds: { left: 0, right: 1, top: 1, bottom: 0 },
       coordinate_system: "tile-local-xz-0-to-1",
@@ -123,9 +123,9 @@ test("stored gzip meshes can be loaded into typed arrays and retrieved without g
       layout,
       source_identity: identity,
     });
-    assert.deepEqual(loaded.positions, mesh.positions);
-    assert.deepEqual(loaded.indices, mesh.indices);
-    assert.deepEqual(loaded.uvs, mesh.uvs);
+    assert.deepEqual(loaded.heights, mesh.heights);
+    assert.deepEqual(loaded.validity, mesh.validity);
+    assert.deepEqual(loaded.tones, mesh.tones);
     assert.deepEqual(loaded.patterns, mesh.patterns);
     assert.deepEqual(loaded.iterations, mesh.iterations);
     const handler = create_mesh_handler({

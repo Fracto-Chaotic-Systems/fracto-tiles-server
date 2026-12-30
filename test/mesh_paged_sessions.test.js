@@ -11,6 +11,9 @@ function fixture() {
       short_code: code,
       namespace: inventory.namespace,
       compressed_bytes: 100,
+      neighbor_mask: 0,
+      window_sha256: "b".repeat(64),
+      dependency_current: true,
       sha256: "a".repeat(64),
     });
   const observations = [];
@@ -25,7 +28,7 @@ function fixture() {
     store,
     ttl_ms: 300000,
     has_active_jobs: () => false,
-    identity: () => ({ version: 3 }),
+    identity: () => ({ version: 5 }),
   });
   return { store, sessions, observations };
 }
@@ -115,14 +118,14 @@ test("metadata mode reads only indexed rows and leaves filesystem and source val
 test("batch contracts reject duplicates, excess records, aggregate bytes and unknown fields before writes", async () => {
   const { store, sessions } = fixture(),
     opened = await sessions.open({ mode: "metadata-v1" });
-  const records = store.inventory
-    .page("")
-    .map((r) => ({
-      short_code: r.short_code,
-      sha256: r.sha256,
-      bytes: r.compressed_bytes,
-      status: r.status,
-    }));
+  const records = store.inventory.page("").map((r) => ({
+    short_code: r.short_code,
+    sha256: r.sha256,
+    neighbor_mask: r.neighbor_mask,
+    window_sha256: r.window_sha256,
+    bytes: r.compressed_bytes,
+    status: r.status,
+  }));
   try {
     assert.throws(
       () =>
@@ -175,18 +178,18 @@ test("a failed batch waits for all publications before releasing an abandoned re
     published.push(code);
     return { stored: true };
   };
-  const transfers = store.inventory
-    .page("", 2)
-    .map((r) => ({
-      record: {
-        short_code: r.short_code,
-        sha256: r.sha256,
-        bytes: r.compressed_bytes,
-        status: r.status,
-      },
-      expected: null,
-      data: Buffer.alloc(100).toString("base64"),
-    }));
+  const transfers = store.inventory.page("", 2).map((r) => ({
+    record: {
+      short_code: r.short_code,
+      sha256: r.sha256,
+      neighbor_mask: r.neighbor_mask,
+      window_sha256: r.window_sha256,
+      bytes: r.compressed_bytes,
+      status: r.status,
+    },
+    expected: null,
+    data: Buffer.alloc(100).toString("base64"),
+  }));
   const request = sessions.batch_write(opened.id, { transfers });
   await failureStarted;
   assert.throws(() => sessions.reset(opened.id), /mesh_session_busy/);

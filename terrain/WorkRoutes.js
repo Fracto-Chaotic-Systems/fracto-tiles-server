@@ -74,21 +74,6 @@ const safe = (fn) => async (req, res) => {
   }
 };
 
-export function recovery_routes(production) {
-  const router = express.Router();
-  if (!production.recovery) return router;
-  router.post(
-    "/",
-    express.json({ limit: "8kb" }),
-    safe((req) => production.recovery.batch(req.body)),
-  );
-  router.get(
-    "/:code",
-    safe((req) => production.recovery.records.get(req.params.code)),
-  );
-  return router;
-}
-
 function claim_route(production, automate, allowed, env) {
   return safe(async (req, user, res) => {
     if (

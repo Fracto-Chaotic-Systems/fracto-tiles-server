@@ -7,13 +7,13 @@ are server-observed activity; they do not claim browser CPU timing.
 The worker-to-owner telemetry relay retains capture timestamps rather than
 stamping worker records when the parent event loop receives them.
 
-Mesh sync protocol 3 uses internal POST `/paged-sessions` to reserve the store.
+The Mesh v3 protocol uses internal POST `/paged-sessions` to reserve the store.
 Identity advertises `catalog_modes:["metadata-v1"]`; pass `{mode:"metadata-v1"}`
 when opening to page indexed metadata without any file stat/read or source build.
-Omitted mode retains checked `validated-v1` pages for older callers. Metadata
+Omitting the mode requests source validation during paging (`validated-v1`). Metadata
 pages report `unverified` counts without manufacturing proof. POST
 `/:id/prepare/:code` under `/paged-sessions` checks a pinned record and file
-signature, then validates/reuses proof and recovers legacy bytes just before copy.
+signature, then validates the mesh or reuses a matching receipt before copying.
 It returns the current ready record and validation flags; an immediate repeated
 prepare with the original pin returns the cached result after a lost reply.
 POST `/paged-sessions/:id/page` accepts `{snapshot,after,limit}` and starts an
@@ -43,8 +43,7 @@ acknowledgement. Capacity is checked for the complete group's compressed bytes.
 Identity advertises this receiver implementation with `group-commit-v1`; the
 request format remains `batch-v1`, so existing coordinators use it automatically.
 Failed file writes settle before the group responds; successful files persist,
-and uncommitted intents are recovered normally after a crash. The last source batch is cached for lost-reply retry after
-legacy retagging. Partial receiver success remains durable and deduplicates by
+and uncommitted intents are recovered normally after a crash. The sender caches the last batch so it can retry a lost reply. Partial receiver success remains durable and deduplicates by
 checksum on retry. A failed batch waits for all active file operations before
 the lease can close. Page/reset and unrelated operations remain blocked while
 that batch is active. No inventory schema or source-validation rules change.
@@ -57,21 +56,17 @@ their separate observation commit is reported as `observation_commit_ms`.
 These are bounded operational timings, without paths, identities or credentials,
 available only through the existing authenticated mesh transfer endpoints.
 
-Identity also advertises `validated-peer-v1`. Read responses include optional
-`validation:{version,short_code,sha256,bytes,namespace,source_generation,profile}`
-after the actual file matches a durable receipt. Single writes and batch transfer
-items accept that optional field. The coordinator forwards it only between peers
-advertising the capability and matching the complete receipt. All these routes
-require the private service token; remote access additionally requires the paired
-peer secret and ownership of the lease. This assertion trusts a configured peer,
-not a browser field. Matching assertions use SHA-256/length, bounded gzip/attribute
-layout/dimension checks and portable header identity checks instead of numerical
-reads/rebuilds. Missing, malformed or incompatible assertions use full validation.
-Unverified/stale source files still need full verification and safe repair before
-the sender emits an assertion; accepted imports receive their own durable receipt.
-No inventory schema changes are required; old peers retain the full-check path.
+The Mesh v3 protocol advertises `validated-peer-v3`. When the actual
+file matches a durable receipt, reads can include a `validation` object
+with `version`, `short_code`, `sha256`, `bytes`, `namespace`, `source_generation`,
+`profile`, `neighbor_mask` and `window_sha256`. The coordinator forwards matching
+receipts to capable peers. Manual sync checks incoming files against local
+sources unless it already has a matching local receipt. Configured replication
+can use peer validation to avoid rebuilding geometry. A mismatched receipt
+fails validation. Remote access requires the paired peer secret and lease
+ownership in addition to internal service authentication.
 
-Legacy mesh sync acquisition uses internal `/sessions/start` and
+Full-catalog mesh synchronization uses internal `/sessions/start` and
 `/sessions/:id/status` POST routes behind the service token. Scans reserve the
 store, report checked-file counts, and return the catalog when ready, so large
 volumes do not need one long HTTP request. Closing an in-flight scan marks it
@@ -80,27 +75,25 @@ legacy `/sessions` route remains available. Numerical tile directories are not
 traversed; sharing reads only the source tile for each candidate mesh, through
 the configured tile loader (which may download missing remote-cache tiles).
 Sources are released after each read to bound retained memory.
-Internal POST `/identity` exposes version 3, portable namespace, source generation
-and build profile for a cheap compatibility check before reserving either store.
-Both peers must support version 3; index coverage/fingerprints and source storage
-mode may differ. Legacy catalog helpers remain bounded to 500,000 records/64 MiB
-and are not used by protocol 3. Files remain limited to 16 MiB compressed/decompressed. All internal
+Internal POST `/identity` lets the coordinator check Mesh v3 protocol
+compatibility before reserving either store. Both servers must agree on
+the exchange format (`version: 5`), mesh build profile (`profile.version: 3`),
+namespace and numerical source generation. Index coverage and storage layout
+can differ. Full catalogs are limited to 500,000 records and 64 MiB. Paged
+sync avoids this catalog limit. Individual files are limited to 16 MiB
+compressed and 16 MiB decompressed. All internal
 requests require the private service token; admin peer hops use the pair secret.
 
-`SharingValidation.js` owns serial per-file source validation and legacy repair
-during transfer preparation (or legacy checked pages). It verifies the complete geometry against
-the numerical tile and current profile via the SDK. Only proven legacy files
-are retagged. Before atomic journaled replacement, a fsynced-directory hard link
-`<shortcode>.gz.pre-portable-<original-sha256>` preserves the exact original file.
-These backups are never scanned, served or shared; they remain until deliberately
-removed by an operator. A filesystem that cannot preserve a hard link stops
-recovery without replacing the original. No startup-wide migration occurs.
+`SharingValidation.js` validates ready meshes against their numerical source
+windows and build profile during transfer preparation or checked paging.
+It never rewrites a stale header to make it eligible for transfer. When a
+validated peer file replaces an invalid or stale target, a hard link preserves
+the original at `<shortcode>.gz.pre-portable-<original-sha256>`. If the backup
+cannot be created safely, replacement stops. Inventory scans ignore backups.
 Differing sources and corrupt/profile-incompatible files retain their bytes and
 are excluded from readiness and sharing. Temporarily unavailable sources stop
 preparation without changing file readiness. Later applies retry validation.
-Recovery/exclusion counts reach the UI. Metadata preview never changes mesh files.
-When a valid peer copy replaces a rejected stale/invalid target, the target's
-original bytes are retained with the same backup convention before publication.
+Metadata preview never changes mesh files.
 
 Each mesh earns a durable validation receipt once, bound to exact compressed
 SHA-256, source/profile namespace and validator version. New local builds earn

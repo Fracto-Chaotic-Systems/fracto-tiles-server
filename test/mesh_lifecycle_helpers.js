@@ -6,40 +6,27 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import express from "express";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
-import { mesh_relative_path } from "@fracto/sdk/terrain/Paths.js";
-import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
-import {
-  encode_terrain_mesh,
-  terrain_namespace,
-} from "@fracto/sdk/terrain/Cache.js";
+import { v3Files } from "./v3_files.js";
+import { create_window_reader_v3 } from "@fracto/sdk/terrain/Window.js";
 import { create_mesh_handler } from "../terrain/Access.js";
 import { create_mesh_heat_map_handler } from "../terrain/HeatMap.js";
 
-export const identity = { generation: "mesh-lifecycle-test" };
+export const identity = { source_generation: "mesh-lifecycle-test" };
 export const source = Array.from({ length: 256 }, () =>
   Array.from({ length: 256 }, () => [2, 42]),
 );
-const geometry = build_terrain_tile(source);
 
-export async function lifecycle_fixture(layout, run) {
+export async function lifecycle_fixture(layout, run, codes = ["00", "01"]) {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), "fracto-mesh-lifecycle-"),
   );
-  const options = {
-    root: path.join(directory, "meshes"),
+  const { options, filename, write } = await v3Files(
+    path.join(directory, "meshes"),
     layout,
-    source_identity: identity,
-  };
-  const filename = (code) =>
-    path.join(options.root, mesh_relative_path(code, layout));
-  const write = async (code, source_identity = identity) => {
-    const encoded = encode_terrain_mesh(geometry, {
-      short_code: code,
-      namespace: terrain_namespace(source_identity),
-    });
-    await fs.mkdir(path.dirname(filename(code)), { recursive: true });
-    await fs.writeFile(filename(code), encoded.compressed);
-  };
+    identity,
+    source,
+    codes,
+  );
   try {
     await run({ directory, options, filename, write });
   } finally {
@@ -103,18 +90,25 @@ export const map_result = async (request, changes) => {
 
 /** Abruptly kill a separate owner after a durable intent, optionally after publication. */
 export async function crash_owner(options, { code, publish, fixture_file }) {
-  const store_module = new URL(import.meta.resolve("@fracto/sdk/terrain/InventoryStore.js")).href;
-  const paths_module = new URL(import.meta.resolve("@fracto/sdk/terrain/Paths.js")).href;
-  const durable_module = new URL(import.meta.resolve("@fracto/sdk/terrain/DurableFile.js")).href;
+  const store_module = new URL(
+    import.meta.resolve("@fracto/sdk/terrain/InventoryStore.js"),
+  ).href;
+  const paths_module = new URL(
+    import.meta.resolve("@fracto/sdk/terrain/Paths.js"),
+  ).href;
+  const durable_module = new URL(
+    import.meta.resolve("@fracto/sdk/terrain/DurableFile.js"),
+  ).href;
   const script = `
     import fs from 'node:fs/promises'; import path from 'node:path';
     import {MeshInventoryStore} from ${JSON.stringify(store_module)};
     import {mesh_relative_path} from ${JSON.stringify(paths_module)};
     import {durable_replace} from ${JSON.stringify(durable_module)};
     const options=JSON.parse(process.env.FRACTO_TEST_MESH_STORE);
+    options.window_index=new Map(options.window_index);
     const store=await new MeshInventoryStore(options).initialize();
     const code=process.env.FRACTO_TEST_MESH_CODE;
-    await store.begin(code);
+    await store.begin(code,options.metadata);
     if(process.env.FRACTO_TEST_MESH_PUBLISH==='true') {
       const target=path.join(options.root,mesh_relative_path(code,options.layout));
       await fs.mkdir(path.dirname(target),{recursive:true});
@@ -122,10 +116,20 @@ export async function crash_owner(options, { code, publish, fixture_file }) {
     }
     process.send({ready:true}); setInterval(()=>{},1000);
   `;
+  const read = create_window_reader_v3({
+    ...identity,
+    has: (c) => options.window_index.has(c),
+    read_tile: () => source,
+  });
+  const metadata = (await read(code)).metadata;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
     env: {
       ...process.env,
-      FRACTO_TEST_MESH_STORE: JSON.stringify(options),
+      FRACTO_TEST_MESH_STORE: JSON.stringify({
+        ...options,
+        window_index: [...options.window_index],
+        metadata,
+      }),
       FRACTO_TEST_MESH_CODE: code,
       FRACTO_TEST_MESH_PUBLISH: String(publish),
       FRACTO_TEST_MESH_FIXTURE: fixture_file || "",

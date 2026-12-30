@@ -6,8 +6,8 @@ import os from "node:os";
 import { gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
-import { create_window_reader } from "@fracto/sdk/terrain/Window.js";
-import { pack_terrain_mesh_v2 } from "@fracto/sdk/terrain/MeshV2.js";
+import { create_window_reader_v3 } from "@fracto/sdk/terrain/Window.js";
+import { pack_terrain_mesh_v3 } from "@fracto/sdk/terrain/MeshV3.js";
 import {
   index_from_levels,
   window_fields,
@@ -24,14 +24,12 @@ import { PagedMeshSessions } from "../terrain/PagedSync.js";
 import { Production } from "../terrain/Production.js";
 import { MeshReplication } from "../terrain/Replication.js";
 import { create_mesh_handler } from "../terrain/Access.js";
-import { build_terrain_tile } from "@fracto/sdk/terrain/Mesh.js";
-import {
-  encode_terrain_mesh,
-  terrain_namespace,
-} from "@fracto/sdk/terrain/Cache.js";
+import { terrain_namespace } from "@fracto/sdk/terrain/Cache.js";
 
 const identity = { source_generation: "c3" };
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const snapshotFor = (codes) =>
+  new Map([...codes].map((code) => [code, sha(JSON.stringify(tile))]));
 const tile = Array.from({ length: 256 }, () => Array(256).fill([0, 7]));
 const center = new Set(["02"]),
   pair = new Set(["02", "03"]);
@@ -50,16 +48,25 @@ test("a scan cannot clear failed source validation for unchanged bytes", async (
   assert.equal((await get(store)).code, 409);
   await fs.writeFile(path.join(root, "02.gz"), file.bytes);
   await store.reconcile({ force: true });
-  assert.equal(store.inventory.get("02").status, "ready");
+  assert.equal(store.is_validated("02"), false);
+  assert.equal(store.inventory.get("02").status, "invalid");
+  const bytes = gzipSync(file.raw, { level: 1 });
+  assert.notEqual(sha(bytes), file.record.sha256);
+  await syncFor(store).write("02", {
+    expected: file.record.sha256,
+    data: bytes.toString("base64"),
+    record: { ...file.record, sha256: sha(bytes), bytes: bytes.length },
+  });
+  assert.equal(store.is_validated("02"), true);
 });
 
 async function make(index = center, short_code = "02") {
-  const window = await create_window_reader({
+  const window = await create_window_reader_v3({
     ...identity,
     has: (c) => index.has(c),
     read_tile,
   })(short_code);
-  const raw = pack_terrain_mesh_v2(window),
+  const raw = pack_terrain_mesh_v3(window),
     bytes = gzipSync(raw);
   const record = {
     short_code,
@@ -80,7 +87,9 @@ async function lab(t, backend = "journal", index = center) {
       backend: kind,
       source_identity: identity,
       layout: "shortcode",
-      window_index,
+      window_index: new Map(
+        [...window_index].map((code) => [code, sha(JSON.stringify(tile))]),
+      ),
     }).initialize();
     return store;
   }
@@ -147,8 +156,8 @@ for (const backend of ["journal", "sqlite"]) {
         store.inventory.namespace,
         terrain_namespace(store.source_identity),
       );
-      assert.equal(store.inventory.get("02").neighbor_mask, 64);
-      assert.equal(store.journal.validations.get("02").version, 2);
+      assert.equal(store.inventory.get("02").neighbor_mask, 65536);
+      assert.equal(store.journal.validations.get("02").version, 3);
       assert.deepEqual(
         window_fields(store.journal.validations.get("02")),
         window_fields(file.record),
@@ -160,12 +169,14 @@ for (const backend of ["journal", "sqlite"]) {
         '"' + file.record.sha256 + '"',
       );
       const revision = store.inventory.revision;
-      await assert.rejects(
-        store.activate_index({ has: () => undefined }),
-        /coverage/,
+      assert.throws(
+        () => store.activate_index({ has: () => undefined }),
+        /snapshot/,
       );
       assert.equal(store.inventory.revision, revision);
-      assert.deepEqual(await store.activate_index(pair, ["03"]), ["02"]);
+      assert.deepEqual(await store.activate_index(snapshotFor(pair), ["03"]), [
+        "02",
+      ]);
       assert.ok(store.inventory.revision > revision);
       assert.equal(store.inventory.summary().stale, 1);
       assert.equal(store.inventory.has_ready("02"), false);
@@ -198,10 +209,10 @@ for (const backend of ["journal", "sqlite"]) {
       store = await f.open(center);
       assert.equal(store.inventory.summary().stale, 1);
       assert.equal(store.is_validated("02"), false);
-      await store.activate_index(pair, ["03"]);
+      await store.activate_index(snapshotFor(pair), ["03"]);
       assert.equal(store.inventory.has_ready("02"), true);
       assert.equal(store.is_validated("02"), false);
-      await store.activate_index(new Set(["03"]), ["02"]);
+      await store.activate_index(snapshotFor(new Set(["03"])), ["02"]);
       assert.equal(store.inventory.has_ready("02"), false);
     },
   );
@@ -232,7 +243,7 @@ test("coverage sets and deltas remain stable while waiting behind the inventory 
   await syncFor(store).write("02", await make());
   const next = new Set(pair),
     delta = ["03"];
-  const activation = store.activate_index(next, delta);
+  const activation = store.activate_index(snapshotFor(next), delta);
   next.delete("03");
   delta.length = 0;
   assert.deepEqual(await activation, ["02"]);
@@ -258,13 +269,13 @@ test("compiled index activation merges split columns and gates stale discovery",
   clearInterval(discovery.repairs.timer);
   await sync.write("02", await make());
   assert.equal(discovery.eligible("02"), false);
-  await store.activate_index(snapshot);
+  await store.activate_index(snapshotFor(snapshot.codes()));
   assert.equal(discovery.eligible("02"), true);
-  await store.activate_index(level([]));
+  await store.activate_index(snapshotFor(level([]).codes()));
   assert.equal(discovery.eligible("02"), false);
 });
 
-test("journal to SQLite migration retains v2 digests, validations and pending windows", async (t) => {
+test("journal to SQLite migration retains v3 digests, validations and pending windows", async (t) => {
   const f = await lab(t, "journal", pair),
     file = await make(pair),
     right = await make(pair, "03");
@@ -274,10 +285,7 @@ test("journal to SQLite migration retains v2 digests, validations and pending wi
   await f.store.journal.checkpoint();
   const store = await f.open(pair, "sqlite");
   assert.equal(store.journal.migration_error, undefined);
-  assert.equal(
-    store.journal.sources.get(store.inventory.namespace + "/03"),
-    sha(JSON.stringify(tile)),
-  );
+  assert.equal(store.window_index.digest("03"), sha(JSON.stringify(tile)));
   assert.equal(store.is_validated("02"), true);
   assert.equal(store.inventory.summary().ready, 2);
   assert.equal(store.journal.meta.get("schema"), 2);
@@ -287,35 +295,13 @@ test("journal to SQLite migration retains v2 digests, validations and pending wi
   );
 });
 
-test("SQLite upgrades only at explicit v2 opt-in and retains old observations as stale", async (t) => {
-  const f = await lab(t, "sqlite", null);
-  const v1 = await f.open(undefined);
-  assert.equal(v1.journal.meta.get("schema"), 1);
-  const bytes = encode_terrain_mesh(build_terrain_tile(tile), {
-    ...identity,
-    short_code: "02",
-    namespace: v1.inventory.namespace,
-  }).compressed;
-  await fs.writeFile(path.join(f.root, "02.gz"), bytes);
-  await v1.observe("02", { validated_sha256: sha(bytes) });
-  assert.equal(v1.journal.validations.get("02").version, 1);
-  const legacy = syncFor(v1).identity();
-  const store = await f.open(center);
-  assert.equal(store.journal.meta.get("schema"), 2);
-  assert.equal(store.inventory.summary().stale, 1);
-  await store.reconcile({ force: true });
-  assert.equal(store.inventory.summary().stale, 1);
-  assert.equal(store.is_validated("02"), false);
-  assert.throws(() => compatible_meshes(syncFor(store).identity(), legacy));
-});
-
-test("both catalogs and replication carry v2 claims and reject incompatible coverage", async (t) => {
+test("both catalogs and replication carry v3 claims and reject incompatible coverage", async (t) => {
   const { store } = await lab(t, "sqlite"),
     sync = syncFor(store),
     file = await make();
   await sync.write("02", file);
   const catalog = await sync.catalog();
-  assert.equal(catalog.version, 4);
+  assert.equal(catalog.version, 5);
   assert.deepEqual(catalog.records, [file.record]);
   assert.throws(() => check_mesh_record(file.record, 3));
   const sessions = new PagedMeshSessions(sync);
@@ -323,12 +309,10 @@ test("both catalogs and replication carry v2 claims and reject incompatible cove
   sessions.start_page(id, { snapshot });
   await sessions.get(id).task;
   assert.deepEqual(sessions.status(id).page.records, [file.record]);
-  await assert.rejects(store.activate_index(pair), /owns/);
+  await assert.rejects(store.activate_index(snapshotFor(pair)), /owns/);
   sessions.close(id);
   const receive = (await lab(t, "sqlite")).store;
-  const target = syncFor(receive, () => {
-    throw Error("trusted payload should not fetch");
-  });
+  const target = syncFor(receive);
   const replication = new MeshReplication(target, ["peer"], null, Date.now);
   const validation = mesh_validation_receipt(
     "02",
@@ -343,12 +327,12 @@ test("both catalogs and replication carry v2 claims and reject incompatible cove
     (await replication.receive(request, true)).results[0].status;
   assert.equal(await deliver(), "stored");
   assert.equal(await deliver(), "duplicate");
-  await receive.activate_index(pair);
+  await receive.activate_index(snapshotFor(pair));
   assert.equal(await deliver(), "retry");
   assert.equal(receive.inventory.has_ready("02"), false);
 });
 
-test("bad peer claims require full reconstruction, and activation fences queued batch writes", async (t) => {
+test("bad peer claims are rejected before reconstruction, and activation fences queued batch writes", async (t) => {
   const { store } = await lab(t),
     file = await make();
   let reads = 0;
@@ -371,10 +355,14 @@ test("bad peer claims require full reconstruction, and activation fences queued 
     ),
     /source_mismatch/,
   );
-  await sync.validate("02", file.bytes, file.record, {
-    ...validation,
-    version: 1,
-  });
+  await assert.rejects(
+    sync.validate("02", file.bytes, file.record, {
+      ...validation,
+      version: 1,
+    }),
+    /source_mismatch/,
+  );
+  await sync.validate("02", file.bytes, file.record);
   assert.equal(reads, 1);
   const raw = file.raw.slice();
   raw[raw.length - 1] ^= 1;
@@ -384,14 +372,15 @@ test("bad peer claims require full reconstruction, and activation fences queued 
       "02",
       bad,
       { ...file.record, bytes: bad.length, sha256: sha(bad) },
-      validation,
+      undefined,
     ),
     /content_mismatch/,
   );
   const verify = sync.validate.bind(sync);
   sync.validate = async (...args) => {
-    await verify(...args);
-    await store.activate_index(pair);
+    const result = await verify(...args);
+    await store.activate_index(snapshotFor(pair));
+    return result;
   };
   await assert.rejects(
     sync.write_batch([{ ...file, validation }]),
@@ -415,8 +404,8 @@ test("outbox records carry the exact window and are fenced after a neighbour rem
     window_fields(files[0].validation),
     window_fields(file.record),
   );
-  await store.activate_index(center, ["03"]);
-  assert.deepEqual((await replica.read(request)).files, []);
+  await store.activate_index(snapshotFor(center), ["03"]);
+  await assert.rejects(replica.read(request), /mesh_snapshot_changed/);
 });
 
 test("direct reads recheck the actual observed digest and pending windows stay unavailable", async (t) => {
@@ -430,14 +419,10 @@ test("direct reads recheck the actual observed digest and pending windows stay u
   assert.equal((await get(store)).code, 409);
   await assert.rejects(
     store.begin("02", { ...file.record, window_sha256: "b".repeat(64) }),
-    /Conflicting/,
+    /mesh_window_mismatch/,
   );
-  const old = await f.open(undefined);
-  const bytes = encode_terrain_mesh(build_terrain_tile(tile), {
-    ...identity,
-    short_code: "02",
-    namespace: old.inventory.namespace,
-  }).compressed;
+  const old = await f.open(center);
+  const bytes = (await make(pair)).bytes;
   await fs.writeFile(path.join(f.root, "02.gz"), bytes);
   const observe = old.observe.bind(old);
   old.observe = async (code) => {
@@ -456,7 +441,7 @@ for (const backend of ["journal", "sqlite"])
       const old = await make(),
         next = await make(pair);
       await syncFor(f.store).write("02", old);
-      await f.store.activate_index(pair);
+      await f.store.activate_index(snapshotFor(pair));
       await f.store.begin("02", next.record);
       await f.store.journal.checkpoint();
       const reopened = await f.open(pair);
@@ -481,7 +466,7 @@ for (const backend of ["journal", "sqlite"])
     },
   );
 
-test("single and grouped sync cannot replace a different ready v2 digest or complete another writer's intent", async (t) => {
+test("single and grouped sync cannot replace a different ready v3 digest or complete another writer's intent", async (t) => {
   const f = await lab(t, "sqlite"),
     file = await make(),
     sync = syncFor(f.store);

@@ -12,14 +12,18 @@ if (
   !["before", "after"].includes(phase)
 )
   throw Error("Expected isolated crash fixture");
+import { createHash } from "node:crypto";
+const tile = Array.from({ length: 256 }, () => Array(256).fill([0, 7]));
 const store = await new MeshInventoryStore({
   root,
   layout: "shortcode",
   source_identity: { source_generation: "audit" },
   backend: "sqlite",
-  window_index: new Set(["02"]),
+  window_index: new Map([
+    ["02", createHash("sha256").update(JSON.stringify(tile)).digest("hex")],
+  ]),
 }).initialize();
-const tile = Array.from({ length: 256 }, () => Array(256).fill([0, 7]));
+store.flight = true;
 const p = new Production(
   new MeshFileSync({ inventory_store: store, read_tile: () => tile }),
 );

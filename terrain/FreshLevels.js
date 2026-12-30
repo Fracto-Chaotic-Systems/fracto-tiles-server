@@ -3,7 +3,6 @@ import { isDeepStrictEqual as same } from "node:util";
 import fs from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { create_window_reader } from "@fracto/sdk/terrain/Window.js";
 import {
   transform_candidates,
   transform_region,
@@ -343,11 +342,7 @@ export async function probeLevel(p, level) {
       scan.proof.level === level &&
       scan.sources.size < scan.codes.length;
     const { codes, proof } = pending ? scan : candidate(store, level);
-    if (store.v3) return await probeV3Page(p, codes, proof, guard);
-    const windows = await hashWindows(p, codes);
-    guard();
-    check(p);
-    return (store.flight.preview = { ...proof, windows });
+    return await probeV3Page(p, codes, proof, guard);
   } finally {
     p.migration.running = false;
   }
@@ -421,20 +416,6 @@ export async function admitLevel(p, level) {
   }
 }
 
-async function hashWindows(p, codes) {
-  const index = new Set(codes);
-  const reader = create_window_reader({
-    source_generation: p.store.source_identity.source_generation,
-    has: (c) => index.has(c),
-    read_tile: (c) => p.sync.read_tile(c),
-  });
-  const hash = createHash("sha256");
-  for (const code of codes) {
-    const { metadata } = await reader(code);
-    hash.update(code + " " + metadata.window_sha256 + "\n");
-  }
-  return hash.digest("hex");
-}
 export async function verifyWindows(p, level) {
   const guard = p.migration.reserve(true);
   try {
@@ -444,12 +425,10 @@ export async function verifyWindows(p, level) {
       reject("Expected paused admitted level");
     const codes = levelCodes(store.flight.getLevel, level);
     // The producer checks every numerical read against this pinned snapshot.
-    const windows = store.v3
-      ? windowProof(
-          codes,
-          new Map(codes.map((c) => [c, store.window_index.digest(c)])),
-        )
-      : await hashWindows(p, codes);
+    const windows = windowProof(
+      codes,
+      new Map(codes.map((c) => [c, store.window_index.digest(c)])),
+    );
     guard(level);
     if (windows !== store.fresh.extensions.at(-1).windows)
       reject("Numerical windows changed");

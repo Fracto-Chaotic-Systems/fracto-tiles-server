@@ -9,24 +9,25 @@ The files use the SDK level layout. This sample covers W4-F1b (55 level 10
 route files plus 20 level 3 roots). Preserve this directory between runs.
 The sample is local data and is excluded from checkout and deployment.
 
-From this service directory run `node scripts/flight_sample.mjs serve`.
-Use Ctrl+C to stop a foreground instance. The process verifies file hashes,
-profile and identity at startup and listens only on 127.0.0.1 port 3194.
-It accepts unauthenticated GETs for the existing v3 /api/tiles/mesh_inventory,
-/api/tiles/mesh_terrain and /api/tiles/meshes/:short_code contracts described
-below. Cross-origin browser access is limited to the loopback UI on port 3106.
-An unsampled mesh returns 404. A changed file fails closed until restored.
-Coverage and validation receipts come from the fixed sample in memory.
-It runs no production, replication, repair, or persistent inventory writes.
+The development tiles service serves these meshes at port 3104. It opens
+the standalone v3 SQLite inventory under the tile volume in
+`meshes-standalone-v3`. Managed operators continue using their coordinated
+v3 launch configuration. The development store pins the numerical source
+digests for this sample. Its spatial coverage consists of the imported files.
 
-With the listener running, execute `node scripts/flight_sample.mjs bench`
-in another terminal. It measures warm local reads, reads plus v3 inflate
-and full HTTP responses at concurrency one and four. Each file is requested
-once per pass with a ten-second HTTP timeout and no retries. The driver
-verifies all digests. Percentiles exclude the driver checksum, while total
-wall time includes it. The HTTP path uses the normal file and plan handlers.
-This isolates file delivery from SQLite, live tile coverage, reverse proxy
-and production load. Use the results as a baseline for that portion only.
+For an initial development import, stop the tiles process and run
+`node scripts/import_flight_sample.mjs <trusted-manifest-sha256>` in this
+service directory with NODE_ENV set to development and the tile volume
+mounted. The importer requires a new store, verifies the manifest and all
+75 compressed files, checks the source windows and publishes validation
+receipts. Restart the usual service after import.
+
+For timing run `node scripts/flight_sample.mjs bench` on the development
+host. It checks all returned SHA-256 values at concurrency one and four
+against the same manifest. The separate filesystem and inflation timings
+refer to the local reference files. HTTP timings include Docker networking,
+the regular service middleware and inventory checks. Browser caching is
+outside this measurement.
 
 This service initializes opt-in Node telemetry at its HTTP entry point and uses
 explicit SDK transport wrappers for outbound calls. Root supplies private scoped
@@ -55,9 +56,16 @@ POST `/terrain-cache/jobs` and poll GET `/terrain-cache/jobs/:id`. Jobs cache
 short-code-indexed meshes at a native minimum resolution of 1000, preserving
 their region manifest for later flight-simulator assembly. See `terrain/README.md`
 and the shared SDK `terrain/README.md` for storage and geometry contracts.
-Mesh files persist beneath `meshes/` on the active tile volume, initialized
+Mesh files persist beneath `meshes-standalone-v3/` or the coordinated `meshes-v3/` on the active tile volume, initialized
 before the service listens. GET `/meshes/:short_code` retrieves a prebuilt gzip
-mesh asset; its path mirrors the numerical tile's directory structure.
+mesh asset. Its path mirrors the numerical tile's directory structure.
+For a ready v3 record with a current validation receipt, the handler verifies
+the SHA-256 of the compressed bytes and rechecks the receipt and requested
+inventory identity after reading. It sends those bytes as application/gzip
+without HTTP content encoding. The browser inflates them. Legacy files and
+reads without a current receipt retain the full decoding path. A v3 response
+still requires a current receipt. Digest mismatches trigger observation
+and the client must retry with a current plan.
 
 Express service for loading Fracto's compiled tile index and serving tile-derived coverage, raster buffers, heat maps, and manifests. It listens on port 3004 and depends on `@fracto/sdk` and explicit environment configuration.
 

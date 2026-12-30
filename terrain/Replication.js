@@ -13,7 +13,6 @@ import {
   mesh_validation_receipt,
   matches_peer_validation,
 } from "@fracto/sdk/terrain/PeerValidation.js";
-import { validate_mesh_envelope } from "@fracto/sdk/terrain/Validation.js";
 import { publish, digest } from "./Publication.js";
 import { operatorPage } from "./OperatorLevels.js";
 import { receiveFlight } from "./ReplicaReceive.js";
@@ -232,21 +231,10 @@ export class MeshReplication {
     const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data, "base64");
     if (
       bytes.length !== record.bytes ||
-      (!Buffer.isBuffer(data) && bytes.toString("base64") !== data) ||
-      (!this.store.inventory.windowed && digest(bytes) !== record.sha256)
+      (!Buffer.isBuffer(data) && bytes.toString("base64") !== data)
     )
       throw fail("mesh_checksum_mismatch", 422);
-    let metadata;
-    if (this.store.inventory.windowed)
-      ({ metadata } = await this.sync.validate(
-        code,
-        bytes,
-        record,
-        validation,
-        flightPeer,
-      ));
-    else
-      validate_mesh_envelope(bytes, code, this.store.journal.source_identity);
+    const { metadata } = await this.sync.validate(code, bytes, record, validation, flightPeer);
     return { record, code, bytes, metadata };
   }
   async storeFile(file) {

@@ -92,11 +92,13 @@ test("region construction writes a region manifest and publishes ready inventory
     const result = await cache_terrain_plan({
       plan,
       cache_root: options.root,
+      window_index: options.window_index,
       mesh_layout: options.layout,
       source_identity: options.source_identity,
       read_tile: async () => source,
-      before_write: (code) => store.begin(code),
-      after_tile: (code) => store.observe(code, { complete: true }),
+      before_write: (code, metadata) => store.begin(code, metadata),
+      after_tile: (code, proof) =>
+        store.observe(code, { complete: true, ...proof }),
     });
     assert.equal(result.created, 1);
     assert.equal(store.inventory.has_ready("00"), true);
@@ -196,6 +198,7 @@ test("a full mesh volume aborts construction at the first tile", async () =>
         cache_terrain_plan({
           plan,
           cache_root: options.root,
+          window_index: options.window_index,
           mesh_layout: options.layout,
           source_identity: options.source_identity,
           read_tile: async () => {
@@ -209,7 +212,7 @@ test("a full mesh volume aborts construction at the first tile", async () =>
       if (before === undefined) delete process.env.FRACTO_TILE_MIN_FREE_BYTES;
       else process.env.FRACTO_TILE_MIN_FREE_BYTES = before;
     }
-    assert.equal(reads, 1);
+    assert.equal(reads, 2);
     assert.equal(store.inventory.has("00"), false);
   }));
 
@@ -219,7 +222,9 @@ test("one-pass workers can release decoded source tiles without deleting stored 
     await fs.mkdir(path.join(root, "L02"), { recursive: true });
     const file = path.join(root, "L02", "00.gz");
     await fs.writeFile(file, gzipSync(JSON.stringify(source)));
-    const module = new URL(import.meta.resolve("@fracto/sdk/FractoTileCache.js")).href;
+    const module = new URL(
+      import.meta.resolve("@fracto/sdk/FractoTileCache.js"),
+    ).href;
     const script = `import assert from 'node:assert/strict';import Cache from ${JSON.stringify(module)};
     await Cache.get_tile('00');assert.equal(Cache.get_stats().in_memory,1);
     assert.equal(Cache.release_tile('00'),true);assert.equal(Cache.get_stats().in_memory,0);

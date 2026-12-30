@@ -8,12 +8,10 @@ import { once } from "node:events";
 import { MeshInventoryStore } from "@fracto/sdk/terrain/InventoryStore.js";
 import {
   TERRAIN_MESH_PROFILE_V3 as profile,
-  TERRAIN_MESH_PROFILE_V2 as v2,
 } from "@fracto/sdk/terrain/Profile.js";
 import { window_codec } from "@fracto/sdk/terrain/WindowCodec.js";
 import {
   create_window_reader_v3,
-  create_window_reader,
   tone_layout_v3,
 } from "@fracto/sdk/terrain/Window.js";
 import { encode_window_mesh } from "@fracto/sdk/terrain/Cache.js";
@@ -163,9 +161,9 @@ async function setup(input, root, ceiling) {
     records = await json(path.join(input, "records.json"));
   expect("manifest", digest(records), snapshot.manifest);
   if (snapshot.pair.length === 2) {
-    expect("both v2 manifests", snapshot.pair[1].fresh, snapshot.pair[0].fresh);
+    expect("both v3 manifests", snapshot.pair[1].fresh, snapshot.pair[0].fresh);
     expect(
-      "v2 assignments",
+      "v3 assignments",
       snapshot.pair.map((p) => p.assigned),
       [[3, 4, 5], []],
     );
@@ -262,9 +260,9 @@ async function baseline(lab) {
   for (const r of lab.records) {
     const b = await fs.readFile(path.join(lab.input, r.sha256));
     expect(r.short_code + " rollback", hash(b), r.sha256);
-    const { metadata: m } = await window_codec(v2).inflate(b);
+    const { metadata: m } = await window_codec(profile).inflate(b);
     expect(
-      r.short_code + " v2",
+      r.short_code + " v3",
       [m.source_sha256, m.namespace, m.short_code],
       [r.source, r.namespace, r.short_code],
     );
@@ -371,7 +369,6 @@ async function step(lab, phase, level, restart) {
     }
     s.namespace = a.store.inventory.namespace;
     expect("pair namespace", b.store.inventory.namespace, s.namespace);
-    if (s.namespace === lab.records[0].namespace) throw Error("v2 collision");
     s.active = [2, 2];
     s.admitted = [0, 0];
     s.published = [0, 0];
@@ -615,7 +612,7 @@ export async function synthetic(t, dense) {
   const raw = Array.from({ length: 256 }, (_, x) =>
     Array.from({ length: 256 }, (_, y) => [(x % 3) - 1, 5 + (y % 4)]),
   );
-  const read = create_window_reader({
+  const read = create_window_reader_v3({
     source_generation: "fixture",
     has: (c) => codes.includes(c),
     read_tile: () => raw,
@@ -656,7 +653,7 @@ if (process.argv[1] === import.meta.filename) {
       [20, 64, 206],
     );
     await recover(lab);
-    console.log("restored v2", lab.state.run);
+    console.log("restored v3", lab.state.run);
   } finally {
     await lab.close();
   }
