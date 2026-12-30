@@ -1,5 +1,33 @@
 # fracto-tiles-server
 
+## Local flight benchmark
+
+The development machine holds an isolated, ignored sample under
+`terrain-cache/flight-sample-v3/`. Its manifest contains the lab v3 namespace
+and up to 128 [short code, compressed SHA-256] pairs from ready terrain plans.
+The files use the SDK level layout. This sample covers W4-F1b (55 level 10
+route files plus 20 level 3 roots). Preserve this directory between runs.
+The sample is local data and is excluded from checkout and deployment.
+
+From this service directory run `node scripts/flight_sample.mjs serve`.
+Use Ctrl+C to stop a foreground instance. The process verifies file hashes,
+profile and identity at startup and listens only on 127.0.0.1 port 3194.
+It accepts unauthenticated GETs for the existing v3 /api/tiles/mesh_inventory,
+/api/tiles/mesh_terrain and /api/tiles/meshes/:short_code contracts described
+below. Cross-origin browser access is limited to the loopback UI on port 3106.
+An unsampled mesh returns 404. A changed file fails closed until restored.
+Coverage and validation receipts come from the fixed sample in memory.
+It runs no production, replication, repair, or persistent inventory writes.
+
+With the listener running, execute `node scripts/flight_sample.mjs bench`
+in another terminal. It measures warm local reads, reads plus v3 inflate
+and full HTTP responses at concurrency one and four. Each file is requested
+once per pass with a ten-second HTTP timeout and no retries. The driver
+verifies all digests. Percentiles exclude the driver checksum, while total
+wall time includes it. The HTTP path uses the normal file and plan handlers.
+This isolates file delivery from SQLite, live tile coverage, reverse proxy
+and production load. Use the results as a baseline for that portion only.
+
 This service initializes opt-in Node telemetry at its HTTP entry point and uses
 explicit SDK transport wrappers for outbound calls. Root supplies private scoped
 credentials; request/child activity records preserve originating trace context.
