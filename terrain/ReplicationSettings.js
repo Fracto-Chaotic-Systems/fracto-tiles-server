@@ -102,6 +102,13 @@ export class ReplicationSettings {
         m.failures++;
         m.lastFailure = now;
       }
+      if (this.q.store.operator && ["retry","conflict"].includes(r.status)) {
+        const issue = r.status === "conflict" ? "mesh_replica_conflict" :
+          typeof r.issue === "string" &&
+            /^(mesh_[a-z_]{1,48}|invalid_mesh_file|sync_peer_unauthorized)$/.test(r.issue)
+            ? r.issue : "mesh_sync_failed";
+        m.lastIssue = { issue, code: r.code, level: r.code.length, at: now };
+      }
       if (r.status === "duplicate") {
         m.duplicates++;
         m.lastSync = now;

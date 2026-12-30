@@ -14,6 +14,7 @@ import {
 } from "@fracto/sdk/terrain/PeerValidation.js";
 import { validate_mesh_envelope } from "@fracto/sdk/terrain/Validation.js";
 import { publish, digest } from "./Publication.js";
+import { operatorPage } from "./OperatorLevels.js";
 import { receiveFlight } from "./ReplicaReceive.js";
 import { ReplicationQueue } from "./ReplicationQueue.js";
 
@@ -63,7 +64,10 @@ export class MeshReplication {
     if (this.store.sync_owner) return { records: [] };
     const identity = this.sync.identity();
     if (this.flight) {
-      if (
+      if (this.store.operator && this.store.v3) {
+        // The outbox already proves local publication. It outlives assignments.
+        this.flight.check({ flight: this.flight.binding }, [], true);
+      } else if (
         this.store.operator
           ? !this.store.levelPolicy.levels.length
           : this.flight.settings.direction !== "send" ||
@@ -110,7 +114,10 @@ export class MeshReplication {
       const code = record.short_code;
       const current = () => this.queue.owns(peer, lease, record) &&
         same_window(record, this.store.inventory.get(code));
-      if (!current()) throw fail("mesh_snapshot_changed");
+      if (!current()) {
+        if (fast) return;
+        throw fail("mesh_snapshot_changed");
+      }
       if (!this.store.is_validated(code, record.sha256)) return;
       let bytes = fast && this.store.recentMeshes?.get(code, record.sha256);
       if (bytes) metrics?.count("replica_hot");
@@ -320,13 +327,41 @@ export class MeshReplication {
       records = files.map((f) => f?.record);
     }
     check(records, probe, this.sync.protocol_version, this.store);
-    this.flight?.check(identity, records, false);
+    const operator = this.flight && this.store.v3 && this.store.operator;
+    // Authenticate the whole envelope before opening any levels. Membership
+    // in each numerical window is checked separately, including at commit.
+    this.flight?.check(identity, operator ? [] : records, false);
+    const unavailable = new Map();
+    if (operator) {
+      for (const level of new Set(records.map(r => r.short_code.length))) {
+        if (this.store.fresh.counts[level]) continue;
+        if (level < 3) {
+          unavailable.set(level, "mesh_replica_coverage");
+          continue;
+        }
+        try {
+          await operatorPage(this.production, {
+            run: this.store.fresh.run, level, local: true,
+          });
+        } catch (error) {
+          // Another lane may have opened it while this request was queued.
+          if (!this.store.fresh.counts[level])
+            unavailable.set(level, error.code === "ENOSPC" || error.code === "SQLITE_FULL"
+              ? "mesh_sync_storage_failed" : "mesh_replica_index");
+        }
+      }
+    }
     if (write && this.flight && this.store.v3)
       return receiveFlight(this, identity, files);
     const results = [];
     for (const [i, r] of records.entries()) {
-      let status;
+      let status, issue;
       try {
+        if (operator) {
+          if (unavailable.has(r.short_code.length))
+            throw fail(unavailable.get(r.short_code.length), 409);
+          this.flight.check(identity, [r], false);
+        }
         status = write
           ? await this.storeFile(files[i])
           : await this.inspect(r, probe);
@@ -340,8 +375,10 @@ export class MeshReplication {
         )
           throw e;
         status = "retry";
+        if (operator) issue = e.code;
       }
-      results.push({ code: r.short_code, sha256: r.sha256, status });
+      if (operator && status === "retry") issue ??= "mesh_jobs_active";
+      results.push({ code: r.short_code, sha256: r.sha256, status, ...(issue && { issue }) });
       await yieldTurn();
     }
     return { results, ...(!write && !probe && this.store.v3 && this.store.operator && {binary: true}) };

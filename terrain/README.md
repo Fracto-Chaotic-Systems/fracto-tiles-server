@@ -248,6 +248,28 @@ are rechecked for reuse. A new failure stays open for the next explicit pass.
 Cancellation or a service stop returns unstarted requests to open. An active
 persisted production job resumes through normal restart recovery.
 
+## Operator v3 replication
+
+Paired operator stores accept a delivery independently of duty assignments.
+After the peer, run, profile and namespace match, the receiver opens the
+level from its local numerical index on first offer. This reuses the durable
+operator index marker and grants no production rights. Different level totals
+are allowed. Missing local coverage or a mismatched numerical window defers
+only the affected file. Automatic flights still enforce owner/receiver grants.
+
+The first start with this change makes deferred, unleased operator retries
+due immediately, once per namespace and peer. The existing outbox continues
+to drain without new production. Running leases, conflicts and delivered
+receipts are preserved. Do not clear the outbox or regenerate a level to
+catch up. Compare each sender's pending count and last confirmed delivery
+with the receiving level's ready count. Remaining source gaps need repair
+on the receiving host.
+
+The optional `replication.stats.lastIssue` in GET /mesh-production records
+the last retry or conflict with its error code, tile code, level and Unix
+timestamp in milliseconds. This is historical even after recovery. A
+retry response can carry an optional bounded issue code alongside status.
+
 ## Incremental mesh replication
 
 When configured, ReplicationQueue.js installs connection-local SQLite
@@ -315,7 +337,7 @@ on the replica stream. Actual throughput depends on transfer and receiver time.
 ## Automatic v3 receipt processing
 
 ReplicaReceive.js runs only after the authenticated flight route checks the
-peer, level claim and flight identity. Require the owner's exact validation
+peer and flight identity, plus the level claim for automatic flights. Require the owner's exact validation
 receipt, hash the compressed payload once and decode its bounded compact
 envelope. Locally pinned source digests verify the complete window. Unseen
 indexed sources are read locally and shared across concurrent validations.

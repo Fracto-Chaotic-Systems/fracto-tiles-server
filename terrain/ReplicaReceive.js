@@ -29,11 +29,17 @@ export async function receiveFlight(rep, identity, files) {
   };
   try {
     const validated = await stage("validation_ms", () =>
-      Promise.allSettled(files.map((file) => rep.prepareFile(file, true))),
+      Promise.allSettled(files.map(async (file) => {
+        if (store.operator) rep.flight.check(identity, [file.record], false);
+        return rep.prepareFile(file, true);
+      })),
     );
     const prepared = [];
     for (const [i, item] of validated.entries()) {
-      if (item.status === "rejected") failed(item.reason);
+      if (item.status === "rejected") {
+        failed(item.reason);
+        if (store.operator) results[i].issue = item.reason?.code ?? "invalid_mesh_file";
+      }
       else prepared.push({ ...item.value, result: results[i] });
     }
     if (!prepared.length) return { results };
@@ -65,6 +71,7 @@ export async function receiveFlight(rep, identity, files) {
             else fresh.push({ ...item, filename: path.value.filename });
           } catch (error) {
             failed(error);
+            if (store.operator) item.result.issue = error.code ?? "mesh_sync_storage_failed";
           }
         }
       });
@@ -111,7 +118,10 @@ export async function receiveFlight(rep, identity, files) {
           if (write.status === "fulfilled") fresh[i].result.status = "stored";
           else if (write.reason?.message === "unindexed mesh exists")
             fresh[i].result.status = "conflict";
-          else failed(write.reason);
+          else {
+            failed(write.reason);
+            if (store.operator) fresh[i].result.issue = "mesh_sync_storage_failed";
+          }
         }
       } finally {
         delete store.replicaCodes;
@@ -120,6 +130,9 @@ export async function receiveFlight(rep, identity, files) {
     return { results };
   } catch (error) {
     failed(error);
+    if (store.operator)
+      for (const result of results)
+        if (result.status === "retry") result.issue ??= "mesh_sync_storage_failed";
     return { results };
   } finally {
     metrics?.record("total_ms", performance.now() - start);

@@ -37,8 +37,8 @@ export function flightReplication(store, env) {
     owner: flight.owner,
     replica: freshMembers.find((id) => id !== flight.owner),
   };
-  // The v3 receiver admits first. An extension opens replication only for
-  // the admitted codes and only after the owner has the matching grant.
+  // Automatic flights still use paired grants. Operator flights can copy
+  // committed files even after production duty has moved elsewhere.
   const limit = () => (store.v3 ? store.fresh.last : maxLevel);
   const eligible = (code) =>
     code.length <= limit() &&
@@ -53,19 +53,23 @@ export function flightReplication(store, env) {
       policy.state.operation_id ||
       policy.membership.blocked ||
       !same(policy.state.members, freshMembers) ||
-      (!store.operator && !send && policy.state.levels.length) ||
-      !records.every(
-        ({ short_code: code }) =>
-          eligible(code) &&
-          (outgoing
-            ? policy.permits(code.length)
-            : policy.hasClaim(
-                code.length,
-                freshMembers.find((id) => id !== policy.id),
-              )),
-      )
+      (!store.operator && !send && policy.state.levels.length)
     )
       throw fail("mesh_flight_mismatch", 409);
+    if (store.v3 && store.operator) {
+      // Publication created the outgoing lease. Receipt depends only on
+      // paired identity and the local numerical window, never a duty grant.
+      if (!outgoing && records.some(r => !eligible(r.short_code)))
+        throw fail("mesh_replica_coverage", 409);
+      return;
+    }
+    const other = freshMembers.find(id => id !== policy.id);
+    for (const {short_code: code} of records) {
+      if (!eligible(code) || !(outgoing
+        ? policy.permits(code.length)
+        : policy.hasClaim(code.length, other)))
+        throw fail("mesh_flight_mismatch", 409);
+    }
   };
   return {
     peers,

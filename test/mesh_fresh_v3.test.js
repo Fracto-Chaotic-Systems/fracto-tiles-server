@@ -2447,3 +2447,92 @@ test("a source the browser cannot read is read by the server, which records the 
   assert.equal(header.gap.source_code, bad);
   assert.equal(header.gap.diagnostic, "source_malformed");
 });
+
+test("operator peers receive unassigned levels in both directions, drain old retries and reopen", async t => {
+  const {owner, replica, membership_revision, open, active} = await paired(t);
+  const run = owner.s.fresh.run;
+  try {
+    for (const [host,level] of [[owner,13],[replica,12]]) {
+      const {s,p,policy} = host;
+      await operatorPage(p, {run,level:0});
+      await operatorPage(p, {run,level,local:true});
+      policy.apply({action:"operator-save", request_id:"local-level-"+level, levels:[level],
+        expected_revision:policy.state.revision,membership_revision});
+      p.localDelay = 60000;
+      const task = await p.claim("browser",true);
+      clearInterval(p.timer);
+      assert.ok(task?.token);
+      const built = await build_browser_mesh(JSON.parse(p.check(task.token,"browser").json), task.metadata);
+      await p.submit(task.token,"browser",Buffer.from(built.compressed));
+    }
+    // Simulate an old operator outbox reopened after a failed offer.
+    const code = "0".repeat(13);
+    const old = owner.rep.claim({peer:owner.peer});
+    assert.equal(old.records.length,1);
+    owner.rep.queue.finish({peer:owner.peer,lease:old.lease,results:[{
+      code,sha256:old.records[0].sha256,status:"retry",issue:"mesh_replica_index",
+    }]});
+    assert.equal(owner.rep.queue.settings.status(owner.peer).stats.lastIssue.level,13);
+    assert.equal(owner.rep.claim({peer:owner.peer}).records.length,0);
+    await owner.s.close();
+    owner.s = await open(active);
+    const s = owner.s;
+    s.levelPolicy.apply({action:"activate"});
+    const flight = flightReplication(s, {
+      FRACTO_MESH_FLIGHT_MEMBER: s.levelPolicy.id,
+      FRACTO_MESH_REPLICA_MAX_LEVEL: "3",
+      FRACTO_MESH_LEVEL_PEERS: JSON.stringify([owner.peer]),
+      FRACTO_MESH_REPLICATION_PEERS: JSON.stringify([owner.peer]),
+      FRACTO_DATABASE_SYNC_PEERS: JSON.stringify({
+        [owner.peer]: { endpoint: owner.peer, token: "t".repeat(32) },
+      }),
+    });
+    const sync = new MeshFileSync({inventory_store:s});
+    owner.rep = new MeshReplication(sync,[owner.peer],{store:s,db:s.journal.db},Date.now,flight.peers,flight);
+    for (const [a,b,level] of [[owner,replica,13],[replica,owner,12]]) {
+      const batch = a.rep.claim({peer:a.peer});
+      const file = "0".repeat(level);
+      assert.deepEqual(batch.records.map(r=>r.short_code),[file]);
+      assert.equal(b.s.fresh.counts[level],undefined);
+      const incoming = { identity:batch.identity, records:batch.records };
+      await assert.rejects(b.rep.receive({...incoming,identity:{...batch.identity,flight:{}}},false),/mesh_flight_mismatch/);
+      assert.equal(b.s.fresh.counts[level],undefined);
+      const {results} = await b.rep.receive(incoming,false);
+      assert.equal(results[0].status,"missing");
+      assert.equal(b.s.levelPolicy.permits(level),false);
+      const {files} = await a.rep.read({...batch,peer:a.peer});
+      const received = await b.rep.receive({identity:batch.identity,files},true);
+      assert.equal(received.results[0].status,"stored");
+      a.rep.queue.finish({peer:a.peer,lease:batch.lease,results:received.results});
+      assert.equal(a.rep.queue.settings.status(a.peer).stats.pending,0);
+      assert.equal(b.s.is_validated(file),true);
+    }
+    for (const [host,name] of [[owner,"meshes"],[replica,"peer"]]) {
+      assert.equal(host.rep.queue.settings.status(host.peer).stats.pending,0);
+      await host.s.close();
+      host.s = await open(active,name);
+      for(const level of [12,13]) assert.ok(host.s.is_validated("0".repeat(level)));
+    }
+  } finally {
+    for (const host of [owner,replica]) {
+      clearInterval(host.p.timer);
+      if (host.s.journal.db.isOpen) await host.s.close();
+    }
+  }
+});
+
+test("an unavailable operator index or tile cannot reject the other files in an offer", async t => {
+  const {replica, batch, files} = await deliveryFixture(t);
+  const good = files[0].record;
+  const mismatch = {...good,short_code:gridCode(50,0)};
+  const other = {...good,short_code:"0".repeat(13)};
+  replica.s.flight.getLevel = () => ({columns:[]});
+  const offered = await replica.rep.receive({identity:batch.identity,records:[other,good,mismatch]},false);
+  assert.deepEqual(offered.results.map(r=>r.status),["retry","missing","retry"]);
+  assert.equal(offered.results[0].issue,"mesh_replica_index");
+  assert.equal(offered.results[2].issue,"mesh_replica_coverage");
+  const written = await replica.rep.receive({identity:batch.identity,files:[
+    {...files[0],record:other}, files[0],
+  ]},true);
+  assert.deepEqual(written.results.map(r=>r.status),["retry","stored"]);
+});

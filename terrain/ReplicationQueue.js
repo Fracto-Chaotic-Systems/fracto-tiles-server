@@ -101,6 +101,25 @@ export class ReplicationQueue {
       }
     }
     if (flight?.settings.direction === "send") this.seedRoots(flight.peer);
+    // One-time wakeup for the old grant-blocked backlog. Preserve live leases,
+    // conflicts, receipts and backoff on subsequent restarts.
+    if (flight && store.v3 && store.operator) {
+      const key = "replica-index-wakeup:" + this.ns + ":" + flight.peer;
+      if (!store.journal.meta.has(key)) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+          const at = now();
+          this.db.prepare(`UPDATE mesh_outbox SET due=?
+            WHERE peer=? AND ns=? AND state='pending' AND lease IS NULL
+            AND detail='retry' AND due>?`).run(at, flight.peer, this.ns, at);
+          store.journal.meta.set(key, true);
+          this.db.exec("COMMIT");
+        } catch (error) {
+          this.db.exec("ROLLBACK");
+          throw error;
+        }
+      }
+    }
   }
   // The first flight predates the outbox. Probe at most 32 primary keys,
   // preserving acknowledgements, conflicts, leases and retry deadlines.

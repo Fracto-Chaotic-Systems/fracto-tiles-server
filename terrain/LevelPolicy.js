@@ -131,6 +131,7 @@ export class LevelPolicy {
         this.store.flight && {
           operator_v3: {
             local: true,
+            replica_index: true,
             enabled: !!this.store.operator,
             run: this.store.fresh.run,
             counts: this.store.fresh.counts,
