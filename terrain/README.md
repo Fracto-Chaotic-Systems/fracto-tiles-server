@@ -250,6 +250,17 @@ persisted production job resumes through normal restart recovery.
 
 ## Operator v3 replication
 
+GET /mesh-production exposes replication.settings and replication.limits on
+each paired operator server. The internal-token POST
+`/internal/mesh-sync/replication/tune` accepts exactly batch (1–64 meshes),
+parallel (1–8 concurrent batches) and the current revision. Defaults are 32
+and 4. The response is the effective settings including a new revision.
+Invalid input returns 400, unsupported mode 403 and stale revision 409.
+The local namespace and paired peer key scope the saved settings. Claims
+already issued remain valid. The 16 MiB compressed limit still applies and
+each negotiated receive request holds up to 32 meshes. The operator policy
+continues to control destination, direction, retry and level coverage.
+
 Paired operator stores accept a delivery independently of duty assignments.
 After the peer, run, profile and namespace match, the receiver opens the
 level from its local numerical index on first offer. This reuses the durable
@@ -281,7 +292,7 @@ delivery state, attempt count, due time and outcome. Delivery does not depend
 on production job retention. Ordinary observations without a receipt, manual
 sync sessions and incoming replica writes do not create delivery work.
 
-ReplicationSettings.js persists local settings by trusted peer key. POST
+For legacy sharing, ReplicationSettings.js persists local settings by trusted peer key. POST
 status takes a peer key and returns settings and stats. POST save takes peer
 and settings with enabled (boolean), direction (both, send or receive), batch
 (1–8 meshes), parallel (1–2 requests), retry (5–3600 seconds), and revision.
@@ -296,7 +307,7 @@ Replay of a completed lease cannot add a second delivery to the totals.
 
 Replication.js runs behind the internal service token under
 `/internal/mesh-sync/replication`. POST claim accepts a peer key and returns
-up to eight records totaling at most 16 MiB, an identity and a five-minute
+up to eight legacy records or 64 operator records totaling at most 16 MiB, an identity and a five-minute
 lease when work is available. POST read takes peer, lease and the requested
 subset of records. Only current validated bytes with matching checksums
 are returned, as files with validation receipts. POST finish takes peer,

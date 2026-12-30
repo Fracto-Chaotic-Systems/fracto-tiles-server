@@ -1245,6 +1245,7 @@ async function prepareDelivery(t, codes, blocks = false) {
   const run = s.fresh.run;
   t.after(() => clearInterval(p.timer));
   assert.equal(rep.queue.settings.get(peer).batch, 8);
+  assert.throws(() => rep.queue.settings.tune({batch:32,parallel:4,revision:"flight"}), /mesh_settings_managed/);
   for (const host of [owner, replica]) {
     await operatorPage(host.p, { run, level: 0 });
     host.s.flight.getLevel = () => splitColumns(codes);
@@ -1266,10 +1267,14 @@ async function prepareDelivery(t, codes, blocks = false) {
   policy.apply({ action: "commit", id: operation.id });
   for (const member of [policy, replica.policy])
     member.apply({ action: "decision", operation, phase: "committed" });
-  assert.equal(rep.queue.settings.get(peer).batch, 16);
+  assert.equal(rep.queue.settings.get(peer).batch, 32);
+  assert.equal(rep.queue.settings.get(peer).parallel, 4);
   p.localDelay = 60000;
   if(blocks)return {owner,replica};
   for (const code of codes) {
+    // The fixture disables the timer. Finish a full production job before
+    // claiming the next one to build a larger replication backlog.
+    if (p.active && p.active.processed === p.active.total) await p.tick();
     const task = await p.claim("browser", true);
     clearInterval(p.timer);
     assert.ok(task?.token, code);
@@ -1303,6 +1308,7 @@ test("v3 operator leases two disjoint 16-mesh batches and acknowledges them out 
   const { owner, replica } = await prepareDelivery(t, codes);
   const { p, rep, peer } = owner;
   try {
+    rep.queue.settings.tune({batch:16,parallel:2,revision:"flight"});
     const lane = p.metrics.stream(9, "browser");
     for (let i = 0; i < 10; i++) lane.record("commit_wait_ms", 2000);
     assert.ok(p.active);
@@ -1321,7 +1327,7 @@ test("v3 operator leases two disjoint 16-mesh batches and acknowledges them out 
     );
     assert.equal(rep.claim({ peer }).records.length, 0);
     assert.equal(rep.queue.settings.status(peer).stats.active, 32);
-    const oversized = [...first.records, second.records[0]];
+    const oversized = Array(65).fill(first.records[0]);
     await assert.rejects(
       rep.read({ ...first, peer, records: oversized }),
       /mesh_transfer_limit/,
@@ -1359,6 +1365,76 @@ test("v3 operator leases two disjoint 16-mesh batches and acknowledges them out 
     );
   } finally {
     clearInterval(p.timer);
+    await owner.s.close();
+    await replica.s.close();
+  }
+});
+
+test("live v3 tuning persists independently and leaves a full binary lease valid after a reduction", async (t) => {
+  const { ReplicationSettings } =
+    await import("../terrain/ReplicationSettings.js");
+  const { encodeReplica, decodeReplica } =
+    await import("@fracto/sdk/terrain/ReplicaFrames.js");
+  const { owner, replica } = await prepareDelivery(
+    t,
+    Array.from({ length: 64 }, (_, i) => gridCode(i * 4, 0)),
+  );
+  const { rep, peer } = owner;
+  try {
+    const settings = rep.queue.settings;
+    assert.deepEqual(settings.status(peer).limits, { batch: 64, parallel: 8 });
+    const valid = { batch: 64, parallel: 8, revision: "flight" };
+    for (const patch of [
+      { batch: 0 },
+      { batch: 65 },
+      { parallel: 9 },
+      { parallel: 1.2 },
+      { parallel: 0 },
+      { batch: "32" },
+      { peer },
+      { direction: "receive" },
+      { enabled: false },
+    ])
+      assert.throws(
+        () => settings.tune({ ...valid, ...patch }),
+        /invalid_mesh_request/,
+      );
+    const saved = settings.tune(valid);
+    assert.throws(() => settings.tune(valid), /mesh_settings_changed/);
+    assert.equal(replica.rep.queue.settings.get(replica.peer).parallel, 4);
+    assert.deepEqual(new ReplicationSettings(rep.queue).get(peer), saved);
+    const batch = rep.claim({ peer });
+    assert.equal(batch.records.length, 64);
+    assert.equal(batch.lanes, 8);
+    settings.tune({ batch: 1, parallel: 1, revision: saved.revision });
+    assert.equal(settings.get(peer).batch, 1);
+    const offer = await replica.rep.receive(batch, false);
+    assert.equal(offer.receiveLimit, 32);
+    const files = decodeReplica(
+      encodeReplica(await rep.read({ ...batch, peer, binary: true })),
+    ).files;
+    const results = [];
+    for (let i = 0; i < files.length; i += offer.receiveLimit) {
+      const packet = decodeReplica(
+        encodeReplica({
+          identity: batch.identity,
+          files: files.slice(i, i + offer.receiveLimit),
+        }),
+      );
+      results.push(...(await replica.rep.receive(packet, true)).results);
+    }
+    assert.ok(results.every((r) => r.status === "stored"));
+    assert.equal(
+      rep.queue.finish({ peer, lease: batch.lease, results }).count,
+      64,
+    );
+    assert.equal(settings.status(peer).stats.pending, 0);
+    assert.equal(
+      replica.rep.queue.settings.status(replica.peer).stats.pending,
+      0,
+    );
+  } finally {
+    clearInterval(owner.p.timer);
     await owner.s.close();
     await replica.s.close();
   }

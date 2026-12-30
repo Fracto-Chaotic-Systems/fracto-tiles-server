@@ -1,7 +1,7 @@
 import { isDeepStrictEqual as same } from "node:util";
 import {
   MESH_BATCH_FILES,
-  OPERATOR_REPLICATION_FILES,
+  OPERATOR_REPLICATION_DEFAULTS,
   mesh_sync_error as fail,
 } from "@fracto/sdk/terrain/SyncProtocol.js";
 import {
@@ -89,10 +89,12 @@ export function flightReplication(store, env) {
       },
       get batch() {
         return store.v3 && store.operator
-          ? OPERATOR_REPLICATION_FILES
+          ? OPERATOR_REPLICATION_DEFAULTS.batch
           : MESH_BATCH_FILES;
       },
-      parallel: 2,
+      get parallel() {
+        return store.v3 && store.operator ? OPERATOR_REPLICATION_DEFAULTS.parallel : 2;
+      },
       retry: 60,
       revision: "flight",
     },

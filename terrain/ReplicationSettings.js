@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { SqliteCollection } from "@fracto/sdk/terrain/SqliteCollections.js";
 import {
   MESH_BATCH_FILES,
+  OPERATOR_REPLICATION_FILES,
+  OPERATOR_REPLICATION_LANES,
   mesh_sync_error as fail,
 } from "@fracto/sdk/terrain/SyncProtocol.js";
 
@@ -15,8 +17,37 @@ export class ReplicationSettings {
     this.defaults = defaults;
     for (const peer of queue.peers) this.apply(peer, this.get(peer));
   }
+  get tunable() {
+    return !!(this.q.flight && this.q.store.v3 && this.q.store.operator);
+  }
+  key(peer) {
+    return JSON.stringify(["operator-v3", this.q.ns, peer]);
+  }
+  tune(settings) {
+    if (!this.tunable) throw fail("mesh_settings_managed", 403);
+    if (
+      !settings ||
+      Object.keys(settings).length !== 3 ||
+      !range(settings.batch, 1, OPERATOR_REPLICATION_FILES) ||
+      !range(settings.parallel, 1, OPERATOR_REPLICATION_LANES) ||
+      typeof settings.revision !== "string"
+    )
+      throw fail("invalid_mesh_request", 400);
+    const peer = this.q.flight.peer;
+    if (this.get(peer).revision !== settings.revision)
+      throw fail("mesh_settings_changed");
+    const { batch, parallel } = settings;
+    this.config.set(this.key(peer), {
+      batch,
+      parallel,
+      revision: randomUUID(),
+    });
+    return this.get(peer);
+  }
   get(peer) {
     this.q.check(peer);
+    if (this.tunable)
+      return { ...this.q.flight.settings, ...this.config.get(this.key(peer)) };
     if (this.q.flight) return this.q.flight.settings;
     const enabled = this.defaults.has(peer);
     return (
@@ -102,11 +133,16 @@ export class ReplicationSettings {
         m.failures++;
         m.lastFailure = now;
       }
-      if (this.q.store.operator && ["retry","conflict"].includes(r.status)) {
-        const issue = r.status === "conflict" ? "mesh_replica_conflict" :
-          typeof r.issue === "string" &&
-            /^(mesh_[a-z_]{1,48}|invalid_mesh_file|sync_peer_unauthorized)$/.test(r.issue)
-            ? r.issue : "mesh_sync_failed";
+      if (this.q.store.operator && ["retry", "conflict"].includes(r.status)) {
+        const issue =
+          r.status === "conflict"
+            ? "mesh_replica_conflict"
+            : typeof r.issue === "string" &&
+                /^(mesh_[a-z_]{1,48}|invalid_mesh_file|sync_peer_unauthorized)$/.test(
+                  r.issue,
+                )
+              ? r.issue
+              : "mesh_sync_failed";
         m.lastIssue = { issue, code: r.code, level: r.code.length, at: now };
       }
       if (r.status === "duplicate") {
@@ -152,6 +188,12 @@ export class ReplicationSettings {
       [...this.samples(peer, now).values()].reduce((a, b) => a + b, 0) / 60;
     return {
       settings,
+      ...(this.tunable && {
+        limits: {
+          batch: OPERATOR_REPLICATION_FILES,
+          parallel: OPERATOR_REPLICATION_LANES,
+        },
+      }),
       stats: {
         ...this.getMetrics(peer),
         ...this.q.reconciliation.summary(peer),

@@ -543,6 +543,7 @@ export function create_mesh_file_sync_router(options) {
     const actions = {
       status: ({ peer }) => policy.status(peer),
       save: (body) => policy.save(body),
+      tune: (body) => policy.tune(body),
       claim: (body) => replication.claim(body),
       read: (body) => replication.read(body),
       finish: (body) => replication.queue.finish(body),

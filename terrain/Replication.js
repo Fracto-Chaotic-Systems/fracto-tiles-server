@@ -6,6 +6,7 @@ import {
   MESH_BATCH_BYTES,
   MESH_BATCH_FILES,
   OPERATOR_REPLICATION_FILES,
+  OPERATOR_RECEIVE_FILES,
   mesh_sync_error as fail,
 } from "@fracto/sdk/terrain/SyncProtocol.js";
 import {
@@ -101,7 +102,8 @@ export class MeshReplication {
       }
     }
     this.flight?.check(identity, batch.records, true);
-    return { ...batch, identity, ...(this.store.operator && this.store.v3 && { binaryAvailable: true }) };
+    return { ...batch, identity, ...(this.store.operator && this.store.v3 &&
+      { binaryAvailable: true, lanes: batch.parallel }) };
   }
   async read({ peer, lease, records, binary }) {
     check(records, false, this.sync.protocol_version, this.store);
@@ -322,7 +324,9 @@ export class MeshReplication {
   async receive({ identity, records, files }, write, probe = false) {
     compatible_meshes(this.sync.identity(), identity);
     if (write) {
-      if (!Array.isArray(files) || files.length > MESH_BATCH_FILES)
+      const max = this.flight && this.store.v3 && this.store.operator
+        ? OPERATOR_RECEIVE_FILES : MESH_BATCH_FILES;
+      if (!Array.isArray(files) || files.length > max)
         throw fail("invalid_mesh_request", 400);
       records = files.map((f) => f?.record);
     }
@@ -381,6 +385,7 @@ export class MeshReplication {
       results.push({ code: r.short_code, sha256: r.sha256, status, ...(issue && { issue }) });
       await yieldTurn();
     }
-    return { results, ...(!write && !probe && this.store.v3 && this.store.operator && {binary: true}) };
+    return { results, ...(!write && !probe && this.store.v3 && this.store.operator &&
+      {binary: true, receiveLimit: OPERATOR_RECEIVE_FILES}) };
   }
 }
